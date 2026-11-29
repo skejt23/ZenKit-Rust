@@ -641,6 +641,10 @@ impl<'a> Parser<'a, '_, '_> {
                 push(&mut s.meshes, v, self.b, kw.offset)?;
             } else if kw.raw.eq_ignore_ascii_case(b"aniEnum") {
                 self.enumeration(&mut s)?;
+            } else if self.mode == SyntaxMode::Legacy {
+                self.diagnostic(kw.offset, Recovery::IgnoredTrailingStatements)?;
+                s.diagnostics = std::mem::take(&mut self.diagnostics);
+                return Ok(s);
             } else {
                 return Err(at(ErrorKind::Unsupported, kw.offset));
             }

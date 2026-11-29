@@ -420,6 +420,15 @@ fn legacy_recoveries_are_visible_and_eof_terminates() {
             .any(|d| d.recovery == Recovery::MisspelledEmptySlot)
     );
     assert!(ModelScript::from_mds(text, SyntaxMode::Strict, Limits::default()).is_err());
+    let stray = b"Model(\"M\"){aniEnum{ani(\"A\" 1 \"\" 0 0 M \"x\" F 0 1)}\n*eventSFX(1 \"s\" EMPTY_SLOT)\naniAlias(\"B\" 1 \"\" 0 0 M \"A\" F)";
+    let s = ModelScript::from_mds(stray, SyntaxMode::Legacy, Limits::default()).unwrap();
+    assert_eq!(s.animations.len(), 1);
+    assert!(s.aliases.is_empty());
+    assert_eq!(
+        s.diagnostics.last().map(|d| d.recovery),
+        Some(Recovery::IgnoredTrailingStatements)
+    );
+    assert!(ModelScript::from_mds(stray, SyntaxMode::Strict, Limits::default()).is_err());
     assert!(
         ModelScript::from_mds(
             b"Model(\"M\"){} // eof",

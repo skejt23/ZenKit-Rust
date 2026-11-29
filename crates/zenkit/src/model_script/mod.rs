@@ -60,6 +60,9 @@ pub enum Recovery {
     UnbracedEvents,
     MisspelledEmptySlot,
     QuotedAttachment,
+    /// A statement the `Model` block does not take (such as one left after the closing
+    /// brace of `aniEnum`): it and the rest of the script are ignored.
+    IgnoredTrailingStatements,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Diagnostic {

@@ -8,6 +8,8 @@
 //! [`Vm::from_script`] validates instruction boundaries, symbol roles and branch
 //! targets before constructing mutable cells. Indexed array bounds are checked
 //! during execution to allow [`Vm::grow`], unlike [`Script::validate_code`].
+//! [`Script::validate_runtime_code`] builds that same code index; wrap it in an
+//! `Arc` and pass clones to [`Vm::new`] to share it between machines over one Script.
 //! The VM executes 41 instructions; `MOVSS` is rejected at construction with
 //! [`FaultKind::Wire`] containing [`crate::ErrorKind::Unsupported`].
 //!

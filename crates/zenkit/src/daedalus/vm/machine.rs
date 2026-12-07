@@ -40,10 +40,11 @@ pub(super) enum DefaultBinding {
     Raw(u32),
 }
 
-/// An executing machine owns its mutable state and checked code index while
-/// borrowing immutable Script storage. It does not own or borrow Host between calls.
+/// An executing machine owns its mutable state and shares its checked code index
+/// (machines over one Script may share one) while borrowing immutable Script storage.
+/// It does not own or borrow Host between calls.
 pub struct Vm<'s> {
-    pub(super) code: Executable<'s>,
+    pub(super) code: Arc<Executable<'s>>,
     pub(super) state: RuntimeState<'s>,
     pub(super) policy: Policy,
     pub(super) stack: Vec<StackValue>,
@@ -80,7 +81,16 @@ impl fmt::Debug for Vm<'_> {
     }
 }
 impl<'s> Vm<'s> {
-    pub fn new(code: Executable<'s>, policy: Policy, limits: Limits) -> Result<Self> {
+    /// `code` is an [`Executable`] or an `Arc` of one shared with other machines.
+    /// Build a shareable index with [`Script::validate_runtime_code`], which, like
+    /// [`Vm::from_script`], defers PUSHVV bounds to execution so each machine can
+    /// [`Vm::grow`] its own arrays. [`Script::validate_code`] rejects such bytecode.
+    pub fn new(
+        code: impl Into<Arc<Executable<'s>>>,
+        policy: Policy,
+        limits: Limits,
+    ) -> Result<Self> {
+        let code = code.into();
         let state = RuntimeState::new(code.script(), limits)?;
         Self::with_state(code, state, policy)
     }
@@ -92,13 +102,14 @@ impl<'s> Vm<'s> {
         policy: Policy,
         limits: Limits,
     ) -> Result<Self> {
-        Self::new(script.validate_code_inner(decode, false)?, policy, limits)
+        Self::new(script.validate_runtime_code(decode)?, policy, limits)
     }
     pub fn with_state(
-        code: Executable<'s>,
+        code: impl Into<Arc<Executable<'s>>>,
         state: RuntimeState<'s>,
         policy: Policy,
     ) -> Result<Self> {
+        let code = code.into();
         if !std::ptr::eq(code.script(), state.script) {
             return Err(fault(FaultKind::InvalidHandle));
         }

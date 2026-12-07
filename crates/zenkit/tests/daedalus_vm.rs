@@ -231,6 +231,72 @@ fn runtime_growth_can_enable_previously_out_of_range_indexed_bytecode() {
 }
 
 #[test]
+fn machines_sharing_one_code_index_check_indexed_bounds_against_their_own_growth() {
+    let mut code = Vec::new();
+    code.push(245);
+    word(&mut code, 1);
+    code.push(1);
+    code.push(60);
+    let script = program(
+        vec![
+            sym(b"F", 5, 0, 3, 2, &0u32.to_le_bytes(), -1),
+            sym(b"A", 2, 1, 0, 0, &10u32.to_le_bytes(), -1),
+        ],
+        code,
+    );
+    let shared = std::sync::Arc::new(
+        script
+            .validate_runtime_code(DecodeLimits::default())
+            .unwrap(),
+    );
+    let mut grown = Vm::new(shared.clone(), Policy::default(), Limits::default()).unwrap();
+    let mut fixed = Vm::new(shared.clone(), Policy::default(), Limits::default()).unwrap();
+    assert_eq!(std::sync::Arc::strong_count(&shared), 3);
+
+    grown.grow(id(&script, 1), 1).unwrap();
+    grown.set_global(id(&script, 1), 1, Value::Int(37)).unwrap();
+    assert_eq!(
+        grown
+            .call(&mut NoHost, id(&script, 0), Vec::new())
+            .unwrap()
+            .unwrap()
+            .as_int()
+            .unwrap(),
+        37
+    );
+    assert_eq!(
+        fixed
+            .call(&mut NoHost, id(&script, 0), Vec::new())
+            .unwrap_err()
+            .fault
+            .kind,
+        FaultKind::Index
+    );
+
+    // A state from a different Script cannot pair with the shared index.
+    let other = program(
+        vec![sym(b"F", 5, 0, 3, 2, &0u32.to_le_bytes(), -1)],
+        vec![60],
+    );
+    let foreign = Vm::from_script(
+        &other,
+        DecodeLimits::default(),
+        Policy::default(),
+        Limits::default(),
+    )
+    .unwrap()
+    .into_state();
+    assert_eq!(
+        Vm::with_state(shared.clone(), foreign, Policy::default())
+            .unwrap_err()
+            .kind,
+        FaultKind::InvalidHandle
+    );
+    drop((grown, fixed));
+    assert_eq!(std::sync::Arc::strong_count(&shared), 1);
+}
+
+#[test]
 fn fuel_failure_cannot_be_recovered() {
     let mut code = Vec::new();
     op(&mut code, 75, 0);

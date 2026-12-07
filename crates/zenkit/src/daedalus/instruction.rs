@@ -247,7 +247,13 @@ impl Script {
     pub fn validate_code(&self, limits: DecodeLimits) -> Result<Executable<'_>> {
         self.validate_code_inner(limits, true)
     }
-    pub(crate) fn validate_code_inner(
+    /// The code index [`crate::daedalus::vm::Vm::from_script`] executes: like
+    /// [`Self::validate_code`], but PUSHVV extents are checked at execution against
+    /// possibly grown arrays. Machines over this Script may share it.
+    pub fn validate_runtime_code(&self, limits: DecodeLimits) -> Result<Executable<'_>> {
+        self.validate_code_inner(limits, false)
+    }
+    fn validate_code_inner(
         &self,
         limits: DecodeLimits,
         static_extents: bool,

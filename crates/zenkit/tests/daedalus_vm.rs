@@ -231,6 +231,50 @@ fn runtime_growth_can_enable_previously_out_of_range_indexed_bytecode() {
 }
 
 #[test]
+fn runtimes_of_one_script_write_their_own_copy_of_the_shared_initial_cells() {
+    let script = program(
+        vec![
+            sym(b"TEXT", 3, 1, 0, 0, b"first\n", -1),
+            sym(
+                b"N",
+                2,
+                2,
+                0,
+                0,
+                &[7u32.to_le_bytes(), 9u32.to_le_bytes()].concat(),
+                -1,
+            ),
+        ],
+        vec![60],
+    );
+    let limits = Limits::default();
+    let mut written = RuntimeState::new(&script, limits).unwrap();
+    let untouched = RuntimeState::new(&script, limits).unwrap();
+    let (text, n) = (id(&script, 0), id(&script, 1));
+    written
+        .set_global(text, 0, Value::Bytes(b"second, longer".to_vec()))
+        .unwrap();
+    written.set_global(n, 1, Value::Int(11)).unwrap();
+    written.grow(n, 1).unwrap();
+    assert_eq!(
+        written.global(text, 0).unwrap().as_bytes().unwrap(),
+        b"second, longer"
+    );
+    assert_eq!(written.global(n, 0).unwrap().as_int().unwrap(), 7);
+    assert_eq!(written.global(n, 1).unwrap().as_int().unwrap(), 11);
+    assert_eq!(written.runtime_count(n).unwrap(), 3);
+    assert_eq!(written.string_bytes(), 14);
+    // The other runtime, and one made afterwards, still read the script's values.
+    let later = RuntimeState::new(&script, limits).unwrap();
+    for state in [&untouched, &later] {
+        assert_eq!(state.global(text, 0).unwrap().as_bytes().unwrap(), b"first");
+        assert_eq!(state.global(n, 1).unwrap().as_int().unwrap(), 9);
+        assert_eq!(state.runtime_count(n).unwrap(), 2);
+        assert_eq!(state.string_bytes(), 5);
+    }
+}
+
+#[test]
 fn machines_sharing_one_code_index_check_indexed_bounds_against_their_own_growth() {
     let mut code = Vec::new();
     code.push(245);

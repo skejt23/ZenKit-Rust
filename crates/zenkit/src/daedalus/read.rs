@@ -168,6 +168,8 @@ impl Script {
             raw_names: Vec::new(),
             names: Vec::new(),
             addresses: Vec::new(),
+            initial_cells: Default::default(),
+            initial_cells_build: Default::default(),
         };
         script.build_indexes()?;
         Ok(script)

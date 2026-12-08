@@ -198,7 +198,9 @@ impl Symbol {
     }
 }
 
-/// One immutable DAT document. No Clone duplicates its owner identity.
+/// One DAT document. Its contents never change; the only state it gains after reading
+/// is the cache of the symbols' initial runtime cells, built once on demand. No Clone
+/// duplicates its owner identity.
 pub struct Script {
     owner: u64,
     offset: usize,
@@ -211,6 +213,18 @@ pub struct Script {
     raw_names: Vec<u32>,
     names: Vec<u32>,
     addresses: Vec<u32>,
+    /// The symbols' initial runtime cells, built for the first runtime state and shared
+    /// by every state that borrows this script; they stay until the script is dropped,
+    /// also after every state is gone. They are built only for a state whose
+    /// `vm::Limits::cells` and `vm::Limits::string_bytes` admit all of them, so they hold
+    /// at most that state's cell limit in values and its string limit in bytes. A
+    /// variable function symbol takes one value in the file and up to 4095 cells here,
+    /// so they can be far larger than the DAT. No limit of a later state counts the
+    /// shared copy itself; each state is charged for all its cells and string bytes from
+    /// its creation, and holds its own copy only of the symbols it writes to.
+    initial_cells: std::sync::OnceLock<vm::InitialCells>,
+    /// Held while the initial cells are built, so they are built once.
+    initial_cells_build: std::sync::Mutex<()>,
 }
 impl fmt::Debug for Script {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

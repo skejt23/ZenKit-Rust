@@ -276,7 +276,8 @@ impl<'s> Vm<'s> {
         self.note(r)
     }
     pub fn bind_instance(&mut self, id: InstanceId, symbol: SymbolId) -> Result<()> {
-        self.state.bind_instance(id, symbol)
+        let r = self.state.bind_instance(id, symbol);
+        self.note(r)
     }
     pub fn grow(&mut self, symbol: SymbolId, n: usize) -> Result<()> {
         let r = self.state.grow(symbol, n);
@@ -726,10 +727,13 @@ impl<'s> Vm<'s> {
             && !s.is_member()
             && (!s.is_const() || self.policy.ignore_const)
             && value_matches(&v, s.data_type())
-            && let Some(slot) = self.state.slots[s.index() as usize].values.get_mut(r.index)
-            && !matches!(slot, Value::Bytes(_))
+            && self.state.slots[s.index() as usize]
+                .values
+                .get(r.index)
+                .is_some_and(|slot| !matches!(slot, Value::Bytes(_)))
+            && let Ok(values) = self.state.own(s.index() as usize)
         {
-            *slot = v;
+            values[r.index] = v;
             return Ok(());
         }
         self.write_reference(host, r, v)

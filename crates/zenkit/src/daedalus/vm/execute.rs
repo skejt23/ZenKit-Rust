@@ -247,10 +247,12 @@ impl<'s> Vm<'s> {
         } else {
             None
         };
-        self.context = Some(id);
+        // The context changes only once SELF holds the instance: a failed write leaves
+        // both as they were.
         if let Some(s) = self_symbol {
             self.set_global(s, 0, Value::Instance(Some(id)))?;
         }
+        self.context = Some(id);
         let result = self.call_from_stack(host, symbol);
         self.context = old;
         if let (Some(s), Some(v)) = (self_symbol, old_self) {
@@ -367,7 +369,7 @@ impl<'s> Vm<'s> {
                 )?;
                 let mut copied = Vec::new();
                 reserve(&mut copied, values.len())?;
-                for v in values {
+                for v in values.iter() {
                     local_bytes = checked(
                         local_bytes,
                         v.bytes_len(),
@@ -408,11 +410,16 @@ impl<'s> Vm<'s> {
     fn restore_locals(&mut self, frame: &mut Frame) {
         for (symbol, values) in frame.locals.drain(..) {
             let slot = &mut self.state.slots[symbol.index() as usize];
+            // A local the call never wrote still reads the shared initial cells, which
+            // are what was saved.
+            if matches!(slot.values, state::Cells::Initial(_)) {
+                continue;
+            }
             let before = slot.values.iter().map(Value::bytes_len).sum::<usize>();
             let after = values.iter().map(Value::bytes_len).sum::<usize>();
             self.state.bytes = self.state.bytes - before + after;
             self.state.cells = self.state.cells - slot.values.len() + values.len();
-            slot.values = values;
+            slot.values = state::Cells::Own(values);
         }
         self.snapshot_cells -= frame.local_cells;
         self.temporary_bytes -= frame.local_bytes;
@@ -1271,6 +1278,150 @@ mod tests {
         assert!(host.nested.is_none());
         // The division faulted twice (outer and nested run) and was continued.
         assert_eq!(vm.position_searches, 0);
+    }
+
+    /// Class C, its instances I and J (initializer at 0: return) and SELF.
+    fn instances() -> Script {
+        let of_class = |name: &[u8], flags: u32| {
+            let mut s = sym(name, 7, flags, 0, 0);
+            let end = s.len();
+            s[end - 4..].copy_from_slice(&0u32.to_le_bytes());
+            s
+        };
+        script(
+            &[
+                sym(b"C", 4, 0, 0, 0),
+                of_class(b"I", 1),
+                of_class(b"J", 1),
+                of_class(b"SELF", 0),
+            ],
+            &[60],
+        )
+    }
+
+    #[test]
+    fn a_binding_that_cannot_copy_its_cells_inside_a_callback_ends_the_run() {
+        let script = instances();
+        let id = |i: u32| script.symbol(i).unwrap().id();
+        let mut vm = Vm::new(
+            script.validate_code(DecodeLimits::default()).unwrap(),
+            Policy::default(),
+            Limits::default(),
+        )
+        .unwrap();
+        let class = vm.register_opaque(id(0)).unwrap();
+        let instance = vm.allocate_opaque(id(1), class).unwrap();
+        vm.state.copies_before_failure = Some(0);
+        // Outside a run the failure is reported and the machine stays usable.
+        assert_eq!(
+            vm.bind_instance(instance, id(2)).unwrap_err().kind,
+            FaultKind::Allocation
+        );
+        assert_eq!(vm.terminal, None);
+        // Inside a host callback it is terminal even if the host drops the error.
+        vm.host_depth = 1;
+        assert_eq!(
+            vm.bind_instance(instance, id(2)).unwrap_err().kind,
+            FaultKind::Allocation
+        );
+        assert_eq!(vm.terminal, Some(FaultKind::Allocation));
+        // The failed binding changed nothing.
+        assert_eq!(
+            vm.state.global(id(2), 0).unwrap().as_instance().unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn an_initialization_that_cannot_write_self_keeps_the_context() {
+        let script = instances();
+        let id = |i: u32| script.symbol(i).unwrap().id();
+        let mut vm = Vm::new(
+            script.validate_code(DecodeLimits::default()).unwrap(),
+            Policy::default(),
+            Limits::default(),
+        )
+        .unwrap();
+        let class = vm.register_opaque(id(0)).unwrap();
+        let instance = vm.allocate_opaque(id(1), class).unwrap();
+        // I already has its own cell; the first write to SELF has to copy and fails.
+        vm.state.copies_before_failure = Some(0);
+        let mut host = Lenient { nested: None };
+        let error = vm.init_instance(&mut host, instance, id(1)).unwrap_err();
+        assert_eq!(error.fault.kind, FaultKind::Allocation);
+        assert_eq!(vm.current_instance(), None);
+        assert_eq!(
+            vm.state.global(id(3), 0).unwrap().as_instance().unwrap(),
+            None
+        );
+        // With memory again the same call initializes and restores both.
+        vm.state.copies_before_failure = None;
+        vm.init_instance(&mut host, instance, id(1)).unwrap();
+        assert_eq!(vm.current_instance(), None);
+        assert_eq!(
+            vm.state.global(id(3), 0).unwrap().as_instance().unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_script_with_more_cells_than_the_limit_builds_no_shared_cells() {
+        // A variable function symbol holds one data word in the file and `count` cells
+        // at run time.
+        let mut f = sym(b"F", 5, 0, 0, 0);
+        let properties = 4 + 1 + 1 + 4;
+        f[properties..properties + 4].copy_from_slice(&(4095u32 | 5 << 12).to_le_bytes());
+        let script = script(&[f], &[60]);
+        let limits = Limits {
+            cells: 1000,
+            ..Limits::default()
+        };
+        assert_eq!(
+            RuntimeState::new(&script, limits).unwrap_err().kind,
+            FaultKind::Limit(LimitKind::Cells)
+        );
+        assert!(script.initial_cells.get().is_none());
+        let mut state = RuntimeState::new(&script, Limits::default()).unwrap();
+        assert_eq!(state.cell_count(), 1 + 4095);
+        assert!(script.initial_cells.get().is_some());
+        // Growing by nothing copies nothing.
+        let f = script.symbol(0).unwrap().id();
+        state.copies_before_failure = Some(0);
+        state.grow(f, 0).unwrap();
+        assert_eq!(state.grow(f, 1).unwrap_err().kind, FaultKind::Allocation);
+    }
+
+    #[test]
+    fn a_script_with_more_string_bytes_than_the_limit_builds_no_shared_cells() {
+        // One string variable holding "abcdef".
+        let mut text = Vec::new();
+        word(&mut text, 1);
+        text.extend_from_slice(
+            b"T
+",
+        );
+        word(&mut text, 0);
+        word(&mut text, 1 | 3 << 12);
+        for _ in 0..5 {
+            word(&mut text, 0);
+        }
+        text.extend_from_slice(
+            b"abcdef
+",
+        );
+        word(&mut text, u32::MAX);
+        let script = script(&[text], &[60]);
+        let limits = Limits {
+            string_bytes: 5,
+            ..Limits::default()
+        };
+        assert_eq!(
+            RuntimeState::new(&script, limits).unwrap_err().kind,
+            FaultKind::Limit(LimitKind::Strings)
+        );
+        assert!(script.initial_cells.get().is_none());
+        let state = RuntimeState::new(&script, Limits::default()).unwrap();
+        assert_eq!(state.string_bytes(), 6);
     }
 
     #[test]

@@ -4,10 +4,142 @@
 use super::*;
 
 static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
-pub(super) struct Slot {
-    pub values: Vec<Value>,
+pub(super) struct Slot<'s> {
+    pub values: Cells<'s>,
     pub trap: bool,
     pub locals: bool,
+}
+/// The cells of one symbol: the script's shared initial cells until the runtime first
+/// writes to them, its own copy from then on.
+pub(super) enum Cells<'s> {
+    Initial(&'s [Value]),
+    Own(Vec<Value>),
+}
+impl std::ops::Deref for Cells<'_> {
+    type Target = [Value];
+    #[inline]
+    fn deref(&self) -> &[Value] {
+        match self {
+            Self::Initial(values) => values,
+            Self::Own(values) => values,
+        }
+    }
+}
+impl Cells<'_> {
+    /// The runtime's own cells, copied from the initial ones on the first call.
+    #[inline]
+    fn own(&mut self) -> Result<&mut Vec<Value>> {
+        if let Self::Initial(initial) = *self {
+            let mut copied = Vec::new();
+            reserve(&mut copied, initial.len())?;
+            for value in initial {
+                copied.push(value.try_copy(value.bytes_len())?);
+            }
+            *self = Self::Own(copied);
+        }
+        match self {
+            Self::Own(values) => Ok(values),
+            Self::Initial(_) => unreachable!(),
+        }
+    }
+}
+/// The initial cells of every symbol of one script, in symbol order.
+#[derive(Default)]
+pub struct InitialCells {
+    values: Vec<Value>,
+    /// The cells of symbol `i` are `values[starts[i]..starts[i + 1]]`.
+    starts: Vec<usize>,
+    /// Bytes of all initial strings.
+    string_bytes: usize,
+}
+impl InitialCells {
+    fn new(script: &Script) -> Result<Self> {
+        let mut out = Self::default();
+        reserve(&mut out.starts, script.len() + 1)?;
+        let total = script
+            .symbols()
+            .try_fold(0usize, |total, s| total.checked_add(cell_count(s)))
+            .ok_or_else(|| fault(FaultKind::Allocation))?;
+        out.values
+            .try_reserve_exact(total)
+            .map_err(|_| fault(FaultKind::Allocation))?;
+        for s in script.symbols() {
+            out.starts.push(out.values.len());
+            let n = cell_count(s);
+            match s.initial_value() {
+                InitialValue::Integers(v) => out.values.extend(v.map(Value::Int)),
+                InitialValue::FloatBits(v) => out
+                    .values
+                    .extend(v.map(|n| Value::Float(f32::from_bits(n)))),
+                InitialValue::Strings(v) => {
+                    for raw in v {
+                        // A decoded string is never longer than its raw bytes; one
+                        // that escapes shortened is moved to a buffer of its length.
+                        let exact = |n: usize| {
+                            let mut bytes = Vec::new();
+                            bytes
+                                .try_reserve_exact(n)
+                                .map_err(|_| fault(FaultKind::Allocation))?;
+                            Ok::<Vec<u8>, Fault>(bytes)
+                        };
+                        let mut bytes = exact(raw.raw.len())?;
+                        bytes.extend(raw.decoded());
+                        if bytes.len() < bytes.capacity() {
+                            let mut fitted = exact(bytes.len())?;
+                            fitted.extend_from_slice(&bytes);
+                            bytes = fitted;
+                        }
+                        out.string_bytes = out
+                            .string_bytes
+                            .checked_add(bytes.len())
+                            .ok_or_else(|| fault(FaultKind::Allocation))?;
+                        out.values.push(Value::Bytes(bytes));
+                    }
+                }
+                _ => {
+                    for _ in 0..n {
+                        out.values.push(default_value(s.data_type())?);
+                    }
+                }
+            }
+        }
+        out.starts.push(out.values.len());
+        Ok(out)
+    }
+    fn of(&self, symbol: usize) -> &[Value] {
+        &self.values[self.starts[symbol]..self.starts[symbol + 1]]
+    }
+}
+impl Script {
+    /// The symbols' initial cells, built on the first call. Callers that arrive while
+    /// another one builds them wait for its result; a failed build is tried again by
+    /// the next caller.
+    fn initial_cells(&self) -> Result<&InitialCells> {
+        if let Some(cells) = self.initial_cells.get() {
+            return Ok(cells);
+        }
+        let _building = self
+            .initial_cells_build
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cells) = self.initial_cells.get() {
+            return Ok(cells);
+        }
+        let built = InitialCells::new(self)?;
+        Ok(self.initial_cells.get_or_init(|| built))
+    }
+}
+/// Runtime cells a symbol starts with (none for a member).
+fn cell_count(s: SymbolRef<'_>) -> usize {
+    if s.is_member() {
+        return 0;
+    }
+    match s.data_type() {
+        DataType::Int | DataType::Float | DataType::String => usize::from(s.count()),
+        DataType::Instance => 1,
+        DataType::Function if !s.is_const() => usize::from(s.count()),
+        _ => 0,
+    }
 }
 pub(super) struct Class {
     pub symbol: SymbolId,
@@ -21,18 +153,26 @@ pub(super) struct Instance {
     pub values: Vec<Value>,
 }
 
-/// Owned mutable cells and instance identity, separate from immutable DAT storage.
-/// Host-backed objects stay in Host; extracting this state retains opaque objects.
+/// Mutable cells and instance identity, separate from immutable DAT storage. A symbol's
+/// cells are read from the script's shared initial cells until this state first writes
+/// to them and are its own copy from then on, so a state never observes another state's
+/// writes. Host-backed objects stay in Host; extracting this state retains opaque objects.
 pub struct RuntimeState<'s> {
     pub(super) script: &'s Script,
     pub(super) owner: u64,
-    pub(super) slots: Vec<Slot>,
+    pub(super) slots: Vec<Slot<'s>>,
     pub(super) classes: Vec<Class>,
-    pub(super) members: Vec<Option<MemberKey>>,
+    /// Per symbol: 0, or 1 + the index in `member_keys` of the member it is bound as.
+    pub(super) members: Vec<u32>,
+    /// The members of the registered classes, in registration order.
+    pub(super) member_keys: Vec<MemberKey>,
     pub(super) instances: Vec<Instance>,
     pub(super) cells: usize,
     pub(super) bytes: usize,
     pub(super) limits: Limits,
+    /// Copies of shared cells that still succeed before one fails to allocate.
+    #[cfg(test)]
+    pub(super) copies_before_failure: Option<usize>,
 }
 impl fmt::Debug for RuntimeState<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -55,58 +195,66 @@ impl<'s> RuntimeState<'s> {
             slots: Vec::new(),
             classes: Vec::new(),
             members: Vec::new(),
+            member_keys: Vec::new(),
             instances: Vec::new(),
             cells: 0,
             bytes: 0,
             limits,
+            #[cfg(test)]
+            copies_before_failure: None,
         };
         out.cells = checked(0, script.len(), limits.cells, LimitKind::Cells)?;
-        reserve(&mut out.slots, script.len())?;
-        reserve(&mut out.members, script.len())?;
+        // The state is charged for every cell and string byte it starts with, whether it
+        // goes on reading the script's shared copy or comes to hold its own. Both are
+        // counted before the shared copy is built, all cells first and then the strings:
+        // a script beyond either limit allocates none.
         for s in script.symbols() {
-            let n = if s.is_member() {
-                0
-            } else {
-                match s.data_type() {
-                    DataType::Int | DataType::Float | DataType::String => usize::from(s.count()),
-                    DataType::Instance => 1,
-                    DataType::Function if !s.is_const() => usize::from(s.count()),
-                    _ => 0,
-                }
-            };
-            out.cells = checked(out.cells, n, limits.cells, LimitKind::Cells)?;
-            let mut values = Vec::new();
-            reserve(&mut values, n)?;
-            match s.initial_value() {
-                InitialValue::Integers(v) => values.extend(v.map(Value::Int)),
-                InitialValue::FloatBits(v) => {
-                    values.extend(v.map(|n| Value::Float(f32::from_bits(n))))
-                }
-                InitialValue::Strings(v) => {
+            out.cells = checked(out.cells, cell_count(s), limits.cells, LimitKind::Cells)?;
+        }
+        if script.initial_cells.get().is_none() {
+            let mut bytes = 0;
+            for s in script.symbols() {
+                if let InitialValue::Strings(v) = s.initial_value() {
                     for raw in v {
                         let len = raw.decoded().count();
-                        out.bytes =
-                            checked(out.bytes, len, limits.string_bytes, LimitKind::Strings)?;
-                        let mut bytes = Vec::new();
-                        reserve(&mut bytes, len)?;
-                        bytes.extend(raw.decoded());
-                        values.push(Value::Bytes(bytes));
-                    }
-                }
-                _ => {
-                    for _ in 0..n {
-                        values.push(default_value(s.data_type())?);
+                        bytes = checked(bytes, len, limits.string_bytes, LimitKind::Strings)?;
                     }
                 }
             }
+        }
+        let initial = script.initial_cells()?;
+        out.bytes = checked(
+            0,
+            initial.string_bytes,
+            limits.string_bytes,
+            LimitKind::Strings,
+        )?;
+        reserve(&mut out.slots, script.len())?;
+        reserve(&mut out.members, script.len())?;
+        for symbol in 0..script.len() {
             out.slots.push(Slot {
-                values,
+                values: Cells::Initial(initial.of(symbol)),
                 trap: false,
                 locals: false,
             });
-            out.members.push(None);
+            out.members.push(0);
         }
         Ok(out)
+    }
+    /// This state's own cells of the symbol at `slot`, copied from the script's shared
+    /// initial cells on the first call for it.
+    #[inline]
+    pub(super) fn own(&mut self, slot: usize) -> Result<&mut Vec<Value>> {
+        #[cfg(test)]
+        if matches!(self.slots[slot].values, Cells::Initial(_))
+            && let Some(left) = &mut self.copies_before_failure
+        {
+            if *left == 0 {
+                return Err(fault(FaultKind::Allocation));
+            }
+            *left -= 1;
+        }
+        self.slots[slot].values.own()
     }
     pub fn script(&self) -> &'s Script {
         self.script
@@ -181,7 +329,7 @@ impl<'s> RuntimeState<'s> {
             self.limits.string_bytes,
             LimitKind::Strings,
         )?;
-        self.slots[s.index() as usize].values[index] = value;
+        self.own(s.index() as usize)?[index] = value;
         self.bytes = bytes;
         Ok(())
     }
@@ -200,8 +348,11 @@ impl<'s> RuntimeState<'s> {
                 GivenType::Symbol(s.into()),
             ));
         }
+        if additional == 0 {
+            return Ok(());
+        }
         let total = checked(self.cells, additional, self.limits.cells, LimitKind::Cells)?;
-        let values = &mut self.slots[s.index() as usize].values;
+        let values = self.own(s.index() as usize)?;
         reserve(values, additional)?;
         for _ in 0..additional {
             values.push(default_value(s.data_type())?);
@@ -386,8 +537,16 @@ impl<'s> RuntimeState<'s> {
             return Ok(id);
         }
         reserve(&mut self.classes, 1)?;
+        checked(
+            self.member_keys.len(),
+            members.len(),
+            u32::MAX as usize,
+            LimitKind::Bindings,
+        )?;
+        reserve(&mut self.member_keys, members.len())?;
         for &m in &members {
-            self.members[m.symbol.index() as usize] = Some(m);
+            self.member_keys.push(m);
+            self.members[m.symbol.index() as usize] = self.member_keys.len() as u32;
         }
         self.classes.push(Class {
             symbol: class,
@@ -409,8 +568,10 @@ impl<'s> RuntimeState<'s> {
                 Err(e) => {
                     while self.classes.len() > start {
                         let class = self.classes.pop().unwrap();
+                        let kept = self.member_keys.len() - class.members.len();
+                        self.member_keys.truncate(kept);
                         for m in class.members {
-                            self.members[m.symbol.index() as usize] = None;
+                            self.members[m.symbol.index() as usize] = 0;
                         }
                     }
                     return Err(e);
@@ -523,6 +684,7 @@ impl<'s> RuntimeState<'s> {
             owner: self.owner,
             index: self.instances.len(),
         };
+        self.own(symbol.index() as usize)?[0] = Value::Instance(Some(id));
         self.instances.push(Instance {
             symbol: Some(symbol),
             class: Some(class),
@@ -530,7 +692,6 @@ impl<'s> RuntimeState<'s> {
             values,
         });
         self.cells = cells;
-        self.slots[symbol.index() as usize].values[0] = Value::Instance(Some(id));
         Ok(id)
     }
     pub fn allocate_transient(&mut self, key: HostKey) -> Result<InstanceId> {
@@ -595,8 +756,8 @@ impl<'s> RuntimeState<'s> {
             .class
             .ok_or_else(|| fault(FaultKind::WrongClass))?;
         self.check_instance_symbol(symbol, class)?;
+        self.own(symbol.index() as usize)?[0] = Value::Instance(Some(id));
         self.instances[id.index].symbol = Some(symbol);
-        self.slots[symbol.index() as usize].values[0] = Value::Instance(Some(id));
         Ok(())
     }
     pub fn opaque_member(&self, id: InstanceId, symbol: SymbolId, index: usize) -> Result<&Value> {
@@ -645,7 +806,9 @@ impl<'s> RuntimeState<'s> {
     ) -> Result<MemberKey> {
         let s = self.script.get(symbol)?;
         let instance = self.instance(id)?;
-        let m = self.members[s.index() as usize]
+        let m = (self.members[s.index() as usize] as usize)
+            .checked_sub(1)
+            .map(|key| self.member_keys[key])
             .ok_or_else(|| fault(FaultKind::UnboundMember).at(symbol))?;
         if instance.class != Some(m.class) {
             let expected = self.class(m.class)?.symbol;

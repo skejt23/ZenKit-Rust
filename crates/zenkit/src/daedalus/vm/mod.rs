@@ -1,7 +1,9 @@
 //! Bounded Daedalus execution with an externally owned, reentrant host.
 //!
-//! The VM borrows immutable DAT data and owns runtime state. InstanceId, ClassId
-//! and MemberKey belong to that runtime. Callbacks borrow their arguments from a
+//! The VM borrows the DAT data and owns its runtime state. The cells a symbol starts
+//! with are built once per Script and shared by its runtimes; a runtime copies a
+//! symbol's cells when it first writes to them, so no runtime sees another's writes.
+//! InstanceId, ClassId and MemberKey belong to that runtime. Callbacks borrow their arguments from a
 //! VM-owned buffer and receive a context borrowing only the VM; nested calls
 //! reborrow the host.
 //!
@@ -65,6 +67,7 @@ use super::{
     SymbolId, SymbolRef,
 };
 pub use machine::{HostContext, Vm};
+pub(super) use state::InitialCells;
 pub use state::RuntimeState;
 use std::{
     convert::Infallible,

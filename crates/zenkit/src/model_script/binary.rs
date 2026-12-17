@@ -12,6 +12,16 @@ fn common(r: &mut Reader<'_>, b: &mut Budget) -> Result<Common> {
         flags: Flags(line(r, b)?),
     })
 }
+/// Reads a float word that must hold a whole number within `i32` range.
+fn whole(r: &mut Reader<'_>) -> Result<i32> {
+    let p = r.position();
+    let v = r.f32(CTX)?;
+    if v.is_finite() && v.fract() == 0.0 && v >= i32::MIN as f32 && v < -(i32::MIN as f32) {
+        Ok(v as i32)
+    } else {
+        Err(at(ErrorKind::InvalidData, p))
+    }
+}
 fn event(id: u16, r: &mut Reader<'_>, b: &mut Budget) -> Result<Event> {
     let frame = r.i32(CTX)?;
     Ok(match id {
@@ -48,7 +58,7 @@ fn event(id: u16, r: &mut Reader<'_>, b: &mut Budget) -> Result<Event> {
         }
         0xf5a4 => Event::Particle(Particle {
             frame,
-            index: r.i32(CTX)?,
+            index: whole(r)?,
             name: line(r, b)?,
             position: line(r, b)?,
             attached: Bool32(r.u32(CTX)?),
@@ -56,7 +66,7 @@ fn event(id: u16, r: &mut Reader<'_>, b: &mut Budget) -> Result<Event> {
         }),
         0xf5a5 => Event::ParticleStop(ParticleStop {
             frame,
-            index: r.i32(CTX)?,
+            index: whole(r)?,
         }),
         0xf5a9 => Event::Morph(Morph {
             frame,
@@ -66,7 +76,7 @@ fn event(id: u16, r: &mut Reader<'_>, b: &mut Budget) -> Result<Event> {
         }),
         0xf5aa => Event::CameraTremor(CameraTremor {
             frame,
-            fields: [r.i32(CTX)?, r.i32(CTX)?, r.i32(CTX)?, r.i32(CTX)?],
+            fields: [whole(r)?, whole(r)?, whole(r)?, whole(r)?],
         }),
         _ => return Err(at(ErrorKind::Unsupported, r.position() - 4)),
     })

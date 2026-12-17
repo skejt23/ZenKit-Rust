@@ -185,7 +185,7 @@ fn workflow_messages() {
     use zenkit::{
         GameVersion,
         archive::Format,
-        model_script::{ModelScript, Recovery, SyntaxMode},
+        model_script::{ModelScript, Recovery},
         objects::{Graph, Link, Metadata, Object, ObjectArchive},
         savegame::{SaveMetadata, SaveSnapshot, StateArchive},
         vfs::{ReadOptions, Vdf},
@@ -197,12 +197,8 @@ fn workflow_messages() {
             .unwrap()
             .push((r.level, r.target.to_owned(), r.args.to_string()))
     });
-    let script = ModelScript::from_mds(
-        b"/ comment\nModel(\"M\"){aniEnum{}}",
-        SyntaxMode::Legacy,
-        Default::default(),
-    )
-    .unwrap();
+    let script =
+        ModelScript::from_mds(b"/ comment\nModel(\"M\"){aniEnum{}}", Default::default()).unwrap();
     assert_eq!(script.diagnostics.len(), 1);
     assert_eq!(script.diagnostics[0].recovery, Recovery::SingleSlashComment);
     assert_eq!(
@@ -289,7 +285,7 @@ fn workflow_messages() {
     }
     messages.lock().unwrap().clear();
     assert!(Vdf::from_bytes(b"invalid", ReadOptions::default()).is_err());
-    assert!(ModelScript::from_mds(b"/ comment", SyntaxMode::Strict, Default::default()).is_err());
+    assert!(ModelScript::from_mds(b"NotAModel", Default::default()).is_err());
     assert!(messages.lock().unwrap().is_empty());
     logging::disable();
 }

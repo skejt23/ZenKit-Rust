@@ -1,16 +1,21 @@
 //! Bounded MDS source and MSB compiled model-script readers.
 //!
-//! Source syntax mode is explicit. Legacy accepts documented recoveries and
-//! retains diagnostics. Events retain wire/source order and raw tag arguments.
+//! Events retain wire/source order and raw tag arguments.
 //! Reading only; no compiler or serializer is provided.
 //!
-//! Strict source syntax checks delimiters and accepts finite decimal/exponent f32
-//! literals, signed frame integers and quoted `"ATTACH"`. Legacy additionally
-//! accepts missing quotes/braces, optional parentheses, unbraced events, single
-//! slash comments and `EMTPY_SLOT`; corrections have absolute-offset diagnostics.
-//! Comments/semicolon separators are not tokens; ignored parentheses are charged.
-//! Optional legacy blend flags use conventional `MREFIP.` spelling and cannot
-//! cross an explicit closing parenthesis. Required flags retain unknown bytes.
+//! Source scripts have one grammar, the one the games' own scripts need: read
+//! with it, the shipped Gothic II sources give the values of their compiled
+//! scripts, apart from the compiler's own normalization (such as uppercased
+//! names and a [`CameraTremor`]'s first field) and a few malformed lines. Parentheses only separate words. Missing closing quotes and braces,
+//! unbraced events, single-slash comments, the `EMTPY_SLOT` misspelling (which,
+//! as in the games, is not `EMPTY_SLOT`), quoted attachments and statements after
+//! `aniEnum` are accepted, each recorded as a [`Diagnostic`] with its absolute
+//! offset. A caller that wants only tidy sources rejects a script whose
+//! [`ModelScript::diagnostics`] is not empty. Numbers are finite decimal/exponent
+//! f32 literals and signed frame integers. Comments/semicolons are not tokens;
+//! parentheses are charged as tokens. Optional blend flags use the conventional
+//! `MREFIP.` spelling and cannot cross a closing parenthesis. Required flags
+//! retain unknown bytes, and a colon written against them (`M:`).
 //!
 //! Binary strings use exact LF or CRLF delimiters with no leading-space trimming.
 //! Model-tag chunks permit trailing ASCII whitespace after the bone line.
@@ -22,8 +27,8 @@
 //! MDS event blocks attach to the animation, blend or combination that contains them.
 //!
 //! ```
-//! use zenkit::{animation::Limits, model_script::{ModelScript, SyntaxMode}};
-//! let script = ModelScript::from_mds(b"Model(\"M\"){aniEnum{}}", SyntaxMode::Strict, Limits::default())?;
+//! use zenkit::{animation::Limits, model_script::ModelScript};
+//! let script = ModelScript::from_mds(b"Model(\"M\"){aniEnum{}}", Limits::default())?;
 //! assert_eq!(script.model_name.as_deref(), Some(b"M".as_slice()));
 //! # Ok::<(), zenkit::Error>(())
 //! ```
@@ -40,25 +45,22 @@ use crate::{
     values::Date,
 };
 use std::fmt;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SyntaxMode {
-    /// Requires balanced delimiters and quoted strings. Quoted `"ATTACH"` is an
-    /// accepted spelling, recorded by `QuotedAttachment` diagnostics.
-    Strict,
-    /// Accepts missing closing quotes/braces, optional parentheses, unbraced
-    /// events, single-slash comments and `EMTPY_SLOT`, with recovery diagnostics.
-    /// Parentheses are grammar separators; optional blend flags accept only
-    /// established `MREFIP.` spellings to avoid consuming unknown instructions.
-    Legacy,
-}
+/// Something untidy a source script was read past, as the games read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recovery {
+    /// A string ends at its line without a closing quote; trailing whitespace is dropped.
     MissingQuote,
+    /// An unclosed string ended in `)`, which closes the statement instead.
     ClosingParenthesisInUnclosedString,
     SingleSlashComment,
+    /// The script ends inside a block.
     MissingBrace,
+    /// Events follow their animation without braces.
     UnbracedEvents,
+    /// `EMTPY_SLOT`: ignored, as the games' compiled scripts show; the sound keeps the
+    /// shared slot.
     MisspelledEmptySlot,
+    /// A quoted word after a particle position: the particle is attached.
     QuotedAttachment,
     /// A statement the `Model` block does not take (such as one left after the closing
     /// brace of `aniEnum`): it and the rest of the script are ignored.
@@ -69,7 +71,9 @@ pub struct Diagnostic {
     pub offset: usize,
     pub recovery: Recovery,
 }
-/// Retains all MSB boolean bits; source syntax constructs canonical zero/one.
+/// A 32-bit flag word, kept as its raw bits. Compiled scripts store some flags as 0 or 1
+/// ([`Skeleton::disable_mesh`]) and others as 0 or [`FLOAT_ONE_BITS`] ([`Particle::attached`],
+/// [`Sound::empty_slot`]); source scripts build the word their compiled form has.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Bool32(pub u32);
 impl Bool32 {
@@ -111,8 +115,9 @@ pub enum Playback {
     Backward,
 }
 impl Direction {
+    /// An empty direction is how an omitted one compiles, and plays forward.
     pub fn playback(&self) -> Option<Playback> {
-        if self.0.eq_ignore_ascii_case(b"F") {
+        if self.0.is_empty() || self.0.eq_ignore_ascii_case(b"F") {
             Some(Playback::Forward)
         } else if self.0.eq_ignore_ascii_case(b"R") {
             Some(Playback::Backward)
@@ -189,7 +194,21 @@ pub struct Sound {
     pub frame: i32,
     pub name: Vec<u8>,
     pub range: f32,
+    /// The compiled flag of the event's slot: zero when the script asks for an empty slot
+    /// (`EMPTY_SLOT`: the sound plays beside the actor's current one), otherwise
+    /// [`FLOAT_ONE_BITS`] (it takes the actor's sound slot over). Source and compiled
+    /// scripts give the same value.
     pub empty_slot: Bool32,
+}
+/// The bits of 1.0, the word compiled scripts store for a float flag that is set: a sound
+/// without `EMPTY_SLOT` ([`Sound::empty_slot`]) and an attached particle ([`Particle::attached`]).
+pub const FLOAT_ONE_BITS: u32 = 0x3F80_0000;
+impl Sound {
+    /// Whether the sound plays beside the actor's current one (`EMPTY_SLOT`). Read this,
+    /// not `empty_slot.get()`, which is true for the shared slot.
+    pub const fn uses_empty_slot(&self) -> bool {
+        self.empty_slot.0 == 0
+    }
 }
 #[derive(Clone, PartialEq)]
 pub struct Particle {
@@ -197,6 +216,7 @@ pub struct Particle {
     pub index: i32,
     pub name: Vec<u8>,
     pub position: Vec<u8>,
+    /// Zero, or [`FLOAT_ONE_BITS`] when attached, as compiled; source scripts give the same.
     pub attached: Bool32,
     pub attachment_literal: Option<Vec<u8>>,
 }
@@ -212,6 +232,9 @@ pub struct Morph {
     pub node: Vec<u8>,
     pub compiled_values: Option<[f32; 2]>,
 }
+/// Camera tremor fields as whole numbers; compiled scripts store them as floats.
+/// The compiled first field is 1000000 where the source writes 1000, so the two
+/// readers differ there; the other fields are as written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CameraTremor {
     pub frame: i32,
@@ -511,61 +534,44 @@ impl ModelScript {
     /// A little-endian u16 of `0xd000` or at least `0xf000` selects compiled MSB;
     /// other values select source MDS. At least two input bytes are required.
     /// This is a compatibility heuristic, not universal format identification.
-    /// `source_mode` applies only to MDS. Errors never trigger another codec.
+    /// Errors never trigger another codec.
     /// Use [`Self::from_msb`] or [`Self::from_mds`] to choose explicitly.
-    pub fn from_bytes(bytes: &[u8], source_mode: SyntaxMode, limits: Limits) -> Result<Self> {
-        Self::read(&mut Reader::new(bytes), bytes.len(), source_mode, limits)
+    pub fn from_bytes(bytes: &[u8], limits: Limits) -> Result<Self> {
+        Self::read(&mut Reader::new(bytes), bytes.len(), limits)
     }
     /// Select and parse exactly one caller-sized script span. Selection stays
     /// inside the bounded window; following bytes cannot affect it. On error the
     /// parent cursor is unchanged. Errors/diagnostics retain physical offsets.
     /// See [`Self::from_bytes`] for the heuristic and explicit-codec alternatives.
-    pub fn read(
-        r: &mut Reader<'_>,
-        length: usize,
-        source_mode: SyntaxMode,
-        limits: Limits,
-    ) -> Result<Self> {
+    pub fn read(r: &mut Reader<'_>, length: usize, limits: Limits) -> Result<Self> {
         animation::window(r, length, limits, |r, b| {
             let first = r.clone().u16(CTX)?;
             if first >= 0xf000 || first == 0xd000 {
                 binary::read(r, b)
             } else {
-                Self::parse_source(r, b, source_mode, limits)
+                Self::parse_source(r, b, limits)
             }
         })
     }
     pub fn from_msb(bytes: &[u8], limits: Limits) -> Result<Self> {
         Self::read_msb(&mut Reader::new(bytes), bytes.len(), limits)
     }
-    pub fn from_mds(bytes: &[u8], mode: SyntaxMode, limits: Limits) -> Result<Self> {
-        Self::read_mds(&mut Reader::new(bytes), bytes.len(), mode, limits)
+    pub fn from_mds(bytes: &[u8], limits: Limits) -> Result<Self> {
+        Self::read_mds(&mut Reader::new(bytes), bytes.len(), limits)
     }
     /// Compiled scripts are bounded by an explicit enclosing byte span.
     pub fn read_msb(r: &mut Reader<'_>, length: usize, limits: Limits) -> Result<Self> {
         animation::window(r, length, limits, binary::read)
     }
-    /// Parse a complete source span, consuming it only after success. Mode is
-    /// deliberately explicit; Legacy recovery diagnostics remain on the result.
-    pub fn read_mds(
-        r: &mut Reader<'_>,
-        length: usize,
-        mode: SyntaxMode,
-        limits: Limits,
-    ) -> Result<Self> {
-        animation::window(r, length, limits, |r, b| {
-            Self::parse_source(r, b, mode, limits)
-        })
+    /// Parse a complete source span, consuming it only after success. Recovery
+    /// diagnostics remain on the result.
+    pub fn read_mds(r: &mut Reader<'_>, length: usize, limits: Limits) -> Result<Self> {
+        animation::window(r, length, limits, |r, b| Self::parse_source(r, b, limits))
     }
-    fn parse_source(
-        r: &mut Reader<'_>,
-        budget: &mut Budget,
-        mode: SyntaxMode,
-        limits: Limits,
-    ) -> Result<Self> {
+    fn parse_source(r: &mut Reader<'_>, budget: &mut Budget, limits: Limits) -> Result<Self> {
         let p = r.position();
         let bytes = r.take_bytes(r.remaining(), CTX)?;
-        source::read(bytes, p, mode, limits, budget)
+        source::read(bytes, p, limits, budget)
     }
 }
 macro_rules! compact{($ty:ty,$label:literal,$($name:literal=>$value:ident),*)=>{impl fmt::Debug for $ty{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.debug_struct($label)$(.field($name,&self.$value.len()))*.finish_non_exhaustive()}}};}

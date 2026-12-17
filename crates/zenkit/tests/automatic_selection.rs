@@ -4,7 +4,7 @@ use zenkit::{
     archive::{self, Format, Header, Value, Writer},
     io::Reader,
     material::{Material, MaterialRecord},
-    model_script::{ModelScript, SyntaxMode},
+    model_script::ModelScript,
 };
 
 const FORMATS: [(&str, Format); 3] = [
@@ -123,25 +123,22 @@ fn auto_material_rejects_unknown_versions_and_wrong_classes_at_the_header() {
 }
 
 #[test]
-fn auto_script_matches_complete_explicit_codecs_in_both_source_modes() {
-    for mode in [SyntaxMode::Strict, SyntaxMode::Legacy] {
-        assert_eq!(
-            ModelScript::from_bytes(MDS, mode, Limits::default()).unwrap(),
-            ModelScript::from_mds(MDS, mode, Limits::default()).unwrap()
-        );
-        assert_eq!(
-            ModelScript::from_bytes(MSB, mode, Limits::default()).unwrap(),
-            ModelScript::from_msb(MSB, Limits::default()).unwrap()
-        );
-    }
+fn auto_script_matches_complete_explicit_codecs() {
+    assert_eq!(
+        ModelScript::from_bytes(MDS, Limits::default()).unwrap(),
+        ModelScript::from_mds(MDS, Limits::default()).unwrap()
+    );
+    assert_eq!(
+        ModelScript::from_bytes(MSB, Limits::default()).unwrap(),
+        ModelScript::from_msb(MSB, Limits::default()).unwrap()
+    );
     let legacy = b"Model(\"M\"){ / comment\naniEnum{";
-    let recovered = ModelScript::from_bytes(legacy, SyntaxMode::Legacy, Limits::default()).unwrap();
+    let recovered = ModelScript::from_bytes(legacy, Limits::default()).unwrap();
     assert!(!recovered.diagnostics.is_empty());
     assert_eq!(
         recovered,
-        ModelScript::from_mds(legacy, SyntaxMode::Legacy, Limits::default()).unwrap()
+        ModelScript::from_mds(legacy, Limits::default()).unwrap()
     );
-    assert!(ModelScript::from_bytes(legacy, SyntaxMode::Strict, Limits::default()).is_err());
 }
 
 #[test]
@@ -150,19 +147,13 @@ fn auto_script_embedded_windows_preserve_offsets_and_suffixes() {
         let storage = [b"prefix".as_slice(), bytes, b"suffix"].concat();
         let mut r = Reader::new(&storage);
         r.take_bytes(6, "prefix").unwrap();
-        let actual =
-            ModelScript::read(&mut r, bytes.len(), SyntaxMode::Strict, Limits::default()).unwrap();
+        let actual = ModelScript::read(&mut r, bytes.len(), Limits::default()).unwrap();
         let mut explicit = Reader::new(&storage);
         explicit.take_bytes(6, "prefix").unwrap();
         let expected = if bytes == MSB {
             ModelScript::read_msb(&mut explicit, bytes.len(), Limits::default())
         } else {
-            ModelScript::read_mds(
-                &mut explicit,
-                bytes.len(),
-                SyntaxMode::Strict,
-                Limits::default(),
-            )
+            ModelScript::read_mds(&mut explicit, bytes.len(), Limits::default())
         }
         .unwrap();
         assert_eq!(actual, expected);
@@ -177,13 +168,13 @@ fn auto_script_first_word_rule_does_not_fallback_or_inspect_a_short_span_suffix(
         let bytes = [b"pre".as_slice(), &first.to_le_bytes(), &[0; 4], b"suffix"].concat();
         let mut auto = Reader::new(&bytes);
         auto.take_bytes(3, "prefix").unwrap();
-        let result = ModelScript::read(&mut auto, 6, SyntaxMode::Strict, Limits::default());
+        let result = ModelScript::read(&mut auto, 6, Limits::default());
         let mut explicit = Reader::new(&bytes);
         explicit.take_bytes(3, "prefix").unwrap();
         let expected = if first >= 0xf000 || first == 0xd000 {
             ModelScript::read_msb(&mut explicit, 6, Limits::default())
         } else {
-            ModelScript::read_mds(&mut explicit, 6, SyntaxMode::Strict, Limits::default())
+            ModelScript::read_mds(&mut explicit, 6, Limits::default())
         };
         let error = |e: zenkit::Error| (e.kind, e.offset, e.context);
         assert_eq!(result.map_err(error), expected.map_err(error));
@@ -191,8 +182,7 @@ fn auto_script_first_word_rule_does_not_fallback_or_inspect_a_short_span_suffix(
         for length in [0, 1] {
             let mut short = Reader::new(&bytes);
             short.take_bytes(3, "prefix").unwrap();
-            let e = ModelScript::read(&mut short, length, SyntaxMode::Strict, Limits::default())
-                .unwrap_err();
+            let e = ModelScript::read(&mut short, length, Limits::default()).unwrap_err();
             assert_eq!(e.kind, ErrorKind::UnexpectedEof);
             assert_eq!(e.offset, Some(3));
             assert_eq!(short.position(), 3);
@@ -236,7 +226,7 @@ fn auto_script_limits_and_selected_codec_errors_roll_back_parent_state() {
             let mut r = Reader::new(&storage);
             r.take_bytes(6, "prefix").unwrap();
             assert_eq!(
-                ModelScript::read(&mut r, bytes.len(), SyntaxMode::Strict, limits)
+                ModelScript::read(&mut r, bytes.len(), limits)
                     .unwrap_err()
                     .kind,
                 ErrorKind::LimitExceeded

@@ -9,8 +9,6 @@ enum Kind {
     String,
     Left,
     Right,
-    Open,
-    Close,
     Colon,
     Eof,
 }
@@ -26,7 +24,6 @@ struct Parser<'a, 'b, 'input> {
     base: usize,
     pos: usize,
     look: Option<Token<'a>>,
-    mode: SyntaxMode,
     limits: Limits,
     b: &'b mut Budget<'input>,
     diagnostics: Vec<Diagnostic>,
@@ -52,10 +49,9 @@ impl<'a> Parser<'a, '_, '_> {
         let mut after_close = false;
         loop {
             while self.pos < self.bytes.len()
+                // Parentheses only separate words, as in the original grammar.
                 && (space(self.bytes[self.pos])
-                    || self.bytes[self.pos] == b';'
-                    || self.mode == SyntaxMode::Legacy
-                        && matches!(self.bytes[self.pos], b'(' | b')'))
+                    || matches!(self.bytes[self.pos], b';' | b'(' | b')'))
             {
                 if self.bytes[self.pos] == b')' {
                     after_close = true;
@@ -83,10 +79,8 @@ impl<'a> Parser<'a, '_, '_> {
             if c == b'/' {
                 if self.bytes.get(self.pos) == Some(&b'/') {
                     self.pos += 1;
-                } else if self.mode == SyntaxMode::Legacy {
-                    self.diagnostic(offset, Recovery::SingleSlashComment)?;
                 } else {
-                    return Err(at(ErrorKind::InvalidData, offset));
+                    self.diagnostic(offset, Recovery::SingleSlashComment)?;
                 }
                 while self.pos < self.bytes.len() && !matches!(self.bytes[self.pos], b'\r' | b'\n')
                 {
@@ -103,8 +97,6 @@ impl<'a> Parser<'a, '_, '_> {
             let kind = match c {
                 b'{' => Kind::Left,
                 b'}' => Kind::Right,
-                b'(' => Kind::Open,
-                b')' => Kind::Close,
                 b':' => Kind::Colon,
                 b'"' => {
                     raw_start = self.pos;
@@ -117,9 +109,6 @@ impl<'a> Parser<'a, '_, '_> {
                     if self.bytes.get(self.pos) == Some(&b'"') {
                         self.pos += 1;
                     } else {
-                        if self.mode == SyntaxMode::Strict {
-                            return Err(at(ErrorKind::InvalidData, offset));
-                        }
                         self.diagnostic(offset, Recovery::MissingQuote)?;
                         let last = self.bytes[raw_start..raw_end]
                             .iter()
@@ -128,6 +117,11 @@ impl<'a> Parser<'a, '_, '_> {
                         if last.is_some_and(|i| self.bytes[i] == b')') {
                             raw_end = last.unwrap();
                             self.diagnostic(offset, Recovery::ClosingParenthesisInUnclosedString)?;
+                        }
+                        // The compiled scripts keep no whitespace before the line end or the
+                        // parenthesis: `"Turn<tab>)` compiles as `TURN`.
+                        while raw_end > raw_start && space(self.bytes[raw_end - 1]) {
+                            raw_end -= 1;
                         }
                     }
                     Kind::String
@@ -282,9 +276,17 @@ impl<'a> Parser<'a, '_, '_> {
     }
     fn flags(&mut self) -> Result<Flags> {
         let t = self.expect(Kind::Word)?;
-        let raw = self.b.copy(t.raw, Some(t.offset))?;
-        self.maybe(Kind::Colon)?;
-        Ok(Flags(raw))
+        let start = t.offset - self.base;
+        let mut end = start + t.raw.len();
+        let colon = self.peek()?;
+        if self.maybe(Kind::Colon)? && colon.offset == t.offset + t.raw.len() {
+            // `M:` compiles with its colon: copy the word and colon as one span of input.
+            end += 1;
+        }
+        if end - start > self.limits.string_bytes {
+            return Err(at(ErrorKind::LimitExceeded, t.offset));
+        }
+        Ok(Flags(self.b.copy(&self.bytes[start..end], Some(t.offset))?))
     }
     fn direction(&mut self, optional: bool) -> Result<Direction> {
         let t = self.peek()?;
@@ -294,22 +296,11 @@ impl<'a> Parser<'a, '_, '_> {
             self.next()?;
             Ok(Direction(self.b.copy(t.raw, Some(t.offset))?))
         } else if optional {
-            Ok(Direction(self.b.copy(b"F", None)?))
+            // An omitted direction compiles as an empty one.
+            Ok(Direction(vec![]))
         } else {
             Err(at(ErrorKind::InvalidData, t.offset))
         }
-    }
-    fn open(&mut self) -> Result<()> {
-        if self.mode == SyntaxMode::Strict {
-            self.expect(Kind::Open)?;
-        }
-        Ok(())
-    }
-    fn close(&mut self) -> Result<()> {
-        if self.mode == SyntaxMode::Strict {
-            self.expect(Kind::Close)?;
-        }
-        Ok(())
     }
     fn enter(&mut self) -> Result<()> {
         let t = self.expect(Kind::Left)?;
@@ -327,9 +318,6 @@ impl<'a> Parser<'a, '_, '_> {
             return Ok(true);
         }
         if t.kind == Kind::Eof {
-            if self.mode == SyntaxMode::Strict {
-                return Err(at(ErrorKind::UnexpectedEof, t.offset));
-            }
             self.diagnostic(t.offset, Recovery::MissingBrace)?;
             self.depth -= 1;
             return Ok(true);
@@ -351,8 +339,6 @@ impl<'a> Parser<'a, '_, '_> {
         let mut events = vec![];
         if braced {
             self.enter()?;
-        } else if self.mode == SyntaxMode::Strict {
-            return Ok(events);
         } else if self.peek()?.kind == Kind::Word && self.peek()?.raw.starts_with(b"*") {
             let p = self.peek()?.offset;
             self.diagnostic(p, Recovery::UnbracedEvents)?;
@@ -372,7 +358,6 @@ impl<'a> Parser<'a, '_, '_> {
         Ok(events)
     }
     fn event(&mut self, kw: Token<'a>) -> Result<Event> {
-        self.open()?;
         let event = if kw.raw.eq_ignore_ascii_case(b"*eventTag") {
             let frame = self.optional_int()?.unwrap_or(0);
             let name = self.string()?;
@@ -398,27 +383,29 @@ impl<'a> Parser<'a, '_, '_> {
             let ground = kw.raw.eq_ignore_ascii_case(b"*eventSFXGrnd");
             let frame = self.integer()?;
             let name = self.string()?;
+            // When a sound event states no range, the games' compiled scripts carry 2500 for
+            // a plain sound and 1000 for a ground sound.
             let range = if ground {
                 1000.
             } else {
-                self.named(b"R")?.unwrap_or(1000.)
+                self.named(b"R")?.unwrap_or(2500.)
             };
-            let mut empty_slot = self.keyword(b"EMPTY_SLOT")?;
+            let empty_slot = self.keyword(b"EMPTY_SLOT")?;
             if !empty_slot {
                 let p = self.peek()?.offset;
                 if self.keyword(b"EMTPY_SLOT")? {
-                    if self.mode == SyntaxMode::Strict {
-                        return Err(at(ErrorKind::InvalidData, p));
-                    }
+                    // The games compile this misspelling as no keyword at all: the sound
+                    // keeps the shared slot.
                     self.diagnostic(p, Recovery::MisspelledEmptySlot)?;
-                    empty_slot = true;
                 }
             }
             let s = Sound {
                 frame,
                 name,
                 range,
-                empty_slot: Bool32(u32::from(empty_slot)),
+                // The compiled scripts store this flag as zero for EMPTY_SLOT and as 1.0
+                // (its float bits) otherwise; the source keeps the same encoding.
+                empty_slot: Bool32(if empty_slot { 0 } else { FLOAT_ONE_BITS }),
             };
             if ground {
                 Event::GroundSound(s)
@@ -435,9 +422,6 @@ impl<'a> Parser<'a, '_, '_> {
             if !attached && self.peek()?.kind == Kind::String {
                 let p = self.peek()?.offset;
                 let v = self.string()?;
-                if self.mode == SyntaxMode::Strict && !v.eq_ignore_ascii_case(b"ATTACH") {
-                    return Err(at(ErrorKind::InvalidData, p));
-                }
                 self.diagnostic(p, Recovery::QuotedAttachment)?;
                 attached = true;
                 attachment_literal = Some(v);
@@ -447,7 +431,8 @@ impl<'a> Parser<'a, '_, '_> {
                 index,
                 name,
                 position,
-                attached: Bool32(u32::from(attached)),
+                // Compiled as a float, like the sound slot: 1.0 when attached.
+                attached: Bool32(if attached { FLOAT_ONE_BITS } else { 0 }),
                 attachment_literal,
             })
         } else if kw.raw.eq_ignore_ascii_case(b"*eventPFXStop") {
@@ -475,14 +460,12 @@ impl<'a> Parser<'a, '_, '_> {
         } else {
             return Err(at(ErrorKind::Unsupported, kw.offset));
         };
-        self.close()?;
         Ok(event)
     }
     fn enumeration(&mut self, s: &mut ModelScript) -> Result<()> {
         self.enter()?;
         while !self.done()? {
             let kw = self.expect(Kind::Word)?;
-            self.open()?;
             if kw.raw.eq_ignore_ascii_case(b"ani") {
                 let common = self.common()?;
                 let model = self.string()?;
@@ -509,7 +492,6 @@ impl<'a> Parser<'a, '_, '_> {
                         break;
                     }
                 }
-                self.close()?;
                 let events = self.events()?;
                 push(
                     &mut s.animations,
@@ -531,7 +513,6 @@ impl<'a> Parser<'a, '_, '_> {
                 let common = self.common()?;
                 let alias = self.string()?;
                 let direction = self.direction(true)?;
-                self.close()?;
                 push(
                     &mut s.aliases,
                     Alias {
@@ -552,14 +533,12 @@ impl<'a> Parser<'a, '_, '_> {
                 let flags = if t.kind == Kind::Word
                     && !t.after_close
                     && !t.raw.starts_with(b"*")
-                    && (self.mode == SyntaxMode::Strict
-                        || t.raw.iter().all(|c| b"MREFIP.".contains(c)))
+                    && t.raw.iter().all(|c| b"MREFIP.".contains(c))
                 {
                     Some(self.flags()?)
                 } else {
                     None
                 };
-                self.close()?;
                 let events = self.events()?;
                 push(
                     &mut s.blends,
@@ -579,7 +558,6 @@ impl<'a> Parser<'a, '_, '_> {
                 let common = self.common()?;
                 let model = self.string()?;
                 let last_frame = self.integer()?;
-                self.close()?;
                 let events = self.events()?;
                 push(
                     &mut s.combinations,
@@ -594,12 +572,10 @@ impl<'a> Parser<'a, '_, '_> {
                 )?;
             } else if kw.raw.eq_ignore_ascii_case(b"aniDisable") {
                 let v = self.string()?;
-                self.close()?;
                 push(&mut s.disabled_animations, v, self.b, kw.offset)?;
             } else if kw.raw.eq_ignore_ascii_case(b"modelTag") {
                 let name = self.string()?;
                 let bone = self.string()?;
-                self.close()?;
                 push(
                     &mut s.model_tags,
                     ModelTag {
@@ -619,9 +595,7 @@ impl<'a> Parser<'a, '_, '_> {
     fn script(&mut self) -> Result<ModelScript> {
         let mut s = ModelScript::default();
         self.expect_keyword(b"Model")?;
-        self.open()?;
         s.model_name = Some(self.string()?);
-        self.close()?;
         self.enter()?;
         while !self.done()? {
             let kw = self.expect(Kind::Word)?;
@@ -629,24 +603,18 @@ impl<'a> Parser<'a, '_, '_> {
                 if s.skeleton.is_some() {
                     return Err(at(ErrorKind::InvalidData, kw.offset));
                 }
-                self.open()?;
                 let name = self.string()?;
                 let disable_mesh = Bool32(u32::from(self.keyword(b"DONT_USE_MESH")?));
-                self.close()?;
                 s.skeleton = Some(Skeleton { name, disable_mesh });
             } else if kw.raw.eq_ignore_ascii_case(b"registerMesh") {
-                self.open()?;
                 let v = self.string()?;
-                self.close()?;
                 push(&mut s.meshes, v, self.b, kw.offset)?;
             } else if kw.raw.eq_ignore_ascii_case(b"aniEnum") {
                 self.enumeration(&mut s)?;
-            } else if self.mode == SyntaxMode::Legacy {
+            } else {
                 self.diagnostic(kw.offset, Recovery::IgnoredTrailingStatements)?;
                 s.diagnostics = std::mem::take(&mut self.diagnostics);
                 return Ok(s);
-            } else {
-                return Err(at(ErrorKind::Unsupported, kw.offset));
             }
         }
         let t = self.next()?;
@@ -660,7 +628,6 @@ impl<'a> Parser<'a, '_, '_> {
 pub(super) fn read(
     bytes: &[u8],
     base: usize,
-    mode: SyntaxMode,
     limits: Limits,
     b: &mut Budget,
 ) -> Result<ModelScript> {
@@ -669,7 +636,6 @@ pub(super) fn read(
         base,
         pos: 0,
         look: None,
-        mode,
         limits,
         b,
         diagnostics: vec![],

@@ -39,10 +39,9 @@ fn edited(bytes: &[u8], id: u16, edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
         .flat_map(|(id, _, v)| chunk(id, &v))
         .collect()
 }
-fn source(body: &str, mode: SyntaxMode) -> zenkit::Result<ModelScript> {
+fn source(body: &str) -> zenkit::Result<ModelScript> {
     ModelScript::from_mds(
         format!("Model(\"M\"){{aniEnum{{{body}}}}}").as_bytes(),
-        mode,
         Limits::default(),
     )
 }
@@ -209,8 +208,7 @@ fn morph_fields_nested_opaque_and_indexed_samples() {
 fn binary_and_source_all_collections_events() {
     for s in [
         ModelScript::from_msb(MSB, Limits::default()).unwrap(),
-        ModelScript::from_mds(MDS, SyntaxMode::Strict, Limits::default()).unwrap(),
-        ModelScript::from_mds(MDS, SyntaxMode::Legacy, Limits::default()).unwrap(),
+        ModelScript::from_mds(MDS, Limits::default()).unwrap(),
     ] {
         assert_eq!(s.animations.len(), 1);
         assert_eq!(s.aliases.len(), 1);
@@ -382,23 +380,21 @@ fn raw_tag_payloads_and_unknown_modes_survive() {
     assert_eq!(t.arguments[0], b"future");
 }
 #[test]
-fn strict_preserves_quoted_parenthesis_and_legacy_recovers_lines() {
-    for mode in [SyntaxMode::Strict, SyntaxMode::Legacy] {
-        let s = ModelScript::from_mds(b"Model(\"M)\"){}", mode, Limits::default()).unwrap();
-        assert_eq!(s.model_name.unwrap(), b"M)");
-    }
+fn a_quoted_parenthesis_is_kept_and_an_unclosed_string_ends_at_its_line() {
+    let s = ModelScript::from_mds(b"Model(\"M)\"){}", Limits::default()).unwrap();
+    assert_eq!(s.model_name.unwrap(), b"M)");
+    assert!(s.diagnostics.is_empty());
     for line in [b"\n".as_slice(), b"\r\n"] {
         let bytes = [b"Model(\"M)".as_slice(), line, b"{}"].concat();
-        assert!(ModelScript::from_mds(&bytes, SyntaxMode::Strict, Limits::default()).is_err());
-        let s = ModelScript::from_mds(&bytes, SyntaxMode::Legacy, Limits::default()).unwrap();
+        let s = ModelScript::from_mds(&bytes, Limits::default()).unwrap();
         assert_eq!(s.model_name.unwrap(), b"M");
         assert_eq!(s.diagnostics.len(), 2);
     }
 }
 #[test]
-fn legacy_recoveries_are_visible_and_eof_terminates() {
+fn recoveries_are_visible_and_eof_terminates() {
     let text=b"Model \"M\" { /comment\naniEnum { ani(\"A\" 1 \"\" 0 0 M \"x\" F 0 1) *eventSFX(0 \"s\" EMTPY_SLOT)";
-    let s = ModelScript::from_mds(text, SyntaxMode::Legacy, Limits::default()).unwrap();
+    let s = ModelScript::from_mds(text, Limits::default()).unwrap();
     assert!(
         s.diagnostics
             .iter()
@@ -419,28 +415,26 @@ fn legacy_recoveries_are_visible_and_eof_terminates() {
             .iter()
             .any(|d| d.recovery == Recovery::MisspelledEmptySlot)
     );
-    assert!(ModelScript::from_mds(text, SyntaxMode::Strict, Limits::default()).is_err());
+    let Event::Sound(misspelled) = &s.animations[0].events[0] else {
+        panic!()
+    };
+    // The games compile `EMTPY_SLOT` as no keyword at all.
+    assert!(!misspelled.uses_empty_slot());
+    assert_eq!(misspelled.empty_slot, Bool32(FLOAT_ONE_BITS));
     let stray = b"Model(\"M\"){aniEnum{ani(\"A\" 1 \"\" 0 0 M \"x\" F 0 1)}\n*eventSFX(1 \"s\" EMPTY_SLOT)\naniAlias(\"B\" 1 \"\" 0 0 M \"A\" F)";
-    let s = ModelScript::from_mds(stray, SyntaxMode::Legacy, Limits::default()).unwrap();
+    let s = ModelScript::from_mds(stray, Limits::default()).unwrap();
     assert_eq!(s.animations.len(), 1);
     assert!(s.aliases.is_empty());
     assert_eq!(
         s.diagnostics.last().map(|d| d.recovery),
         Some(Recovery::IgnoredTrailingStatements)
     );
-    assert!(ModelScript::from_mds(stray, SyntaxMode::Strict, Limits::default()).is_err());
-    assert!(
-        ModelScript::from_mds(
-            b"Model(\"M\"){} // eof",
-            SyntaxMode::Strict,
-            Limits::default()
-        )
-        .is_ok()
-    );
+    let tidy = ModelScript::from_mds(b"Model(\"M\"){} // eof", Limits::default()).unwrap();
+    assert!(tidy.diagnostics.is_empty());
 }
 #[test]
 fn source_blend_combination_events_and_optional_fields() {
-    let s=source("aniBlend(\"A\" 4 \"B\" 0.5 0.75 MR){*eventTag(2 \"HIT_DIRECTION\" \"FRONT\")} aniComb(\"C\" 1 \"\" 0 0 M \"x\" 9){*eventSFXGrnd(3 \"s\" EMPTY_SLOT)}",SyntaxMode::Strict).unwrap();
+    let s=source("aniBlend(\"A\" 4 \"B\" 0.5 0.75 MR){*eventTag(2 \"HIT_DIRECTION\" \"FRONT\")} aniComb(\"C\" 1 \"\" 0 0 M \"x\" 9){*eventSFXGrnd(3 \"s\" EMPTY_SLOT)}").unwrap();
     assert_eq!(s.blends[0].layer, Some(4));
     assert_eq!(s.blends[0].flags.as_ref().unwrap().0, b"MR");
     assert_eq!(s.blends[0].events.len(), 1);
@@ -448,26 +442,93 @@ fn source_blend_combination_events_and_optional_fields() {
     let Event::GroundSound(v) = &s.combinations[0].events[0] else {
         panic!()
     };
-    assert!(v.empty_slot.get());
+    assert_eq!(v.empty_slot, Bool32(0));
+}
+#[test]
+fn a_source_sound_event_without_a_range_has_the_compiled_default() {
+    let s=source("ani(\"A\" 1 \"\" 0 0 M \"x\" F 0 1){*eventSFX(1 \"S\" EMPTY_SLOT) *eventSFX(2 \"S\" R:4000) *eventSFXGrnd(3 \"G\")}").unwrap();
+    let ranges: Vec<f32> = s.animations[0]
+        .events
+        .iter()
+        .map(|e| match e {
+            Event::Sound(v) | Event::GroundSound(v) => v.range,
+            _ => panic!(),
+        })
+        .collect();
+    assert_eq!(ranges, [2500., 4000., 1000.]);
+    let slots: Vec<Bool32> = s.animations[0]
+        .events
+        .iter()
+        .map(|e| match e {
+            Event::Sound(v) | Event::GroundSound(v) => v.empty_slot,
+            _ => panic!(),
+        })
+        .collect();
+    assert_eq!(
+        slots,
+        [Bool32(0), Bool32(FLOAT_ONE_BITS), Bool32(FLOAT_ONE_BITS)]
+    );
+}
+#[test]
+fn source_values_take_their_compiled_form() {
+    // Each case is one the shipped Gothic II sources and their compiled scripts show.
+    let s = source(
+        "ani(\"A\" 1 \"\" 0 0 M \"x\" F 0 1){\n*eventSFXGrnd(72 \"Turn\t)\n\
+         *eventPFX(2 1 \"P\" \"BIP01\" ATTACH)\n*eventPFX(3 0 \"P\" \"BIP01\")\n}\n\
+         aniAlias(\"B\" 1 \"\" 0 0 M: \"A\" R)\n\
+         aniAlias(\"C\" 1 \"\" 0 0 M \"A\")",
+    )
+    .unwrap();
+    let Event::GroundSound(turn) = &s.animations[0].events[0] else {
+        panic!()
+    };
+    assert_eq!(turn.name, b"Turn");
+    assert_eq!(s.aliases[0].common.flags.0, b"M:");
+    assert_eq!(s.aliases[0].direction.playback(), Some(Playback::Backward));
+    assert_eq!(s.aliases[1].direction.0, b"");
+    assert_eq!(s.aliases[1].direction.playback(), Some(Playback::Forward));
+    let attached: Vec<Bool32> = s.animations[0].events[1..]
+        .iter()
+        .map(|e| match e {
+            Event::Particle(p) => p.attached,
+            _ => panic!(),
+        })
+        .collect();
+    assert_eq!(attached, [Bool32(FLOAT_ONE_BITS), Bool32(0)]);
+}
+#[test]
+fn a_flag_colon_counts_toward_the_string_limit() {
+    // Twelve flag bytes fit the limit; the colon written against them does not.
+    let limits = Limits {
+        string_bytes: 12,
+        ..Limits::default()
+    };
+    let text = b"Model(\"M\"){aniEnum{aniAlias(\"B\" 1 \"\" 0 0 MREFIPMREFIP: \"A\")}}";
+    let e = ModelScript::from_mds(text, limits).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::LimitExceeded);
+    assert_eq!(
+        e.offset,
+        Some(text.windows(3).position(|v| v == b"MRE").unwrap())
+    );
+    let text = b"Model(\"M\"){aniEnum{aniAlias(\"B\" 1 \"\" 0 0 MREFIPMREFIP \"A\")}}";
+    assert!(ModelScript::from_mds(text, limits).is_ok());
 }
 #[test]
 fn unknown_instructions_never_become_optional_blend_flags() {
-    for mode in [SyntaxMode::Strict, SyntaxMode::Legacy] {
-        let e = source("aniBlend(\"A\" \"B\") unknownInstruction()", mode).unwrap_err();
-        assert_eq!(e.kind, ErrorKind::Unsupported);
-    }
+    let e = source("aniBlend(\"A\" \"B\") unknownInstruction()").unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unsupported);
 }
 #[test]
 fn source_numeric_errors_point_at_real_token() {
     let text = b"Model(\"M\"){aniEnum{aniBlend(\"A\" \"B\" 1e999)}}";
-    let e = ModelScript::from_mds(text, SyntaxMode::Strict, Limits::default()).unwrap_err();
+    let e = ModelScript::from_mds(text, Limits::default()).unwrap_err();
     assert_eq!(
         e.offset,
         Some(text.windows(5).position(|v| v == b"1e999").unwrap())
     );
     let text =
         b"Model(\"M\"){aniEnum{aniBlend(\"A\" \"B\"){*eventTag(0 \"DEF_HIT_END\" \"1 2x\")}}}";
-    let e = ModelScript::from_mds(text, SyntaxMode::Strict, Limits::default()).unwrap_err();
+    let e = ModelScript::from_mds(text, Limits::default()).unwrap_err();
     assert_eq!(
         e.offset,
         Some(text.windows(2).position(|v| v == b"2x").unwrap())
@@ -554,6 +615,22 @@ fn compiled_events_bind_last_animation_across_blends_and_combinations() {
     assert_eq!(morph.compiled_values, Some([0.25, 0.75]));
     assert_eq!(tremor.frame, 29);
     assert_eq!(tremor.fields, [1, 2, 3, 4]);
+}
+#[test]
+fn compiled_float_indices_must_be_whole() {
+    let stop = parts(MSB_EVENT_OWNERS)
+        .into_iter()
+        .find(|v| v.0 == 0xf5a5)
+        .unwrap()
+        .1;
+    for value in [1.5f32, f32::NAN, f32::INFINITY, 2.2e9] {
+        let bytes = edited(MSB_EVENT_OWNERS, 0xf5a5, |v| {
+            v[4..8].copy_from_slice(&value.to_le_bytes())
+        });
+        let error = ModelScript::from_msb(&bytes, Limits::default()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidData);
+        assert_eq!(error.offset, Some(stop + 10));
+    }
 }
 #[test]
 fn compiled_other_declarations_and_scope_markers_preserve_last_animation() {
@@ -645,9 +722,7 @@ fn limits_bound_every_format() {
             _ => l.depth = 0,
         };
         assert_eq!(
-            ModelScript::from_mds(MDS, SyntaxMode::Strict, l)
-                .unwrap_err()
-                .kind,
+            ModelScript::from_mds(MDS, l).unwrap_err().kind,
             ErrorKind::LimitExceeded
         );
     }
@@ -674,7 +749,7 @@ fn bounded_readers_work_on_small_worker_stack() {
             ModelAnimation::from_bytes(MAN, Limits::default()).unwrap();
             MorphMesh::from_bytes(MMB, GameVersion::Gothic1, Limits::default()).unwrap();
             ModelScript::from_msb(MSB, Limits::default()).unwrap();
-            ModelScript::from_mds(MDS, SyntaxMode::Strict, Limits::default()).unwrap();
+            ModelScript::from_mds(MDS, Limits::default()).unwrap();
         })
         .unwrap()
         .join()
@@ -684,9 +759,7 @@ fn bounded_readers_work_on_small_worker_stack() {
 #[test]
 fn explicit_blend_boundary_does_not_consume_flag_named_instruction() {
     assert_eq!(
-        source("aniBlend(\"A\" \"B\") M()", SyntaxMode::Legacy)
-            .unwrap_err()
-            .kind,
+        source("aniBlend(\"A\" \"B\") M()").unwrap_err().kind,
         ErrorKind::Unsupported
     );
 }

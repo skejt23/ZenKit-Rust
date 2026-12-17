@@ -1,7 +1,7 @@
 use zenkit::{
     GameVersion,
     animation::{Limits, ModelAnimation},
-    model_script::{Event, ModelScript, SyntaxMode, TagPayload},
+    model_script::{Event, ModelScript, TagPayload},
     morph::MorphMesh,
 };
 fn main() -> zenkit::Result<()> {
@@ -22,7 +22,6 @@ fn main() -> zenkit::Result<()> {
     assert!(morph.animations[0].sample(1, 1).is_some());
     let script = ModelScript::from_mds(
         include_bytes!("../fixtures/synthetic-animation-mds-g1.mds"),
-        SyntaxMode::Strict,
         limits,
     )?;
     let mut frame_arguments = 0;

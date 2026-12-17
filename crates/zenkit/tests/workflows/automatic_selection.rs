@@ -2,7 +2,7 @@ use zenkit::{
     GameVersion,
     archive::{self, Format, Header},
     material::{Material, MaterialRecord},
-    model_script::{ModelScript, SyntaxMode},
+    model_script::ModelScript,
 };
 
 fn main() -> zenkit::Result<()> {
@@ -22,7 +22,7 @@ fn main() -> zenkit::Result<()> {
     reader.finish()?;
 
     let source = b"Model(\"EXAMPLE\"){aniEnum{}}";
-    let script = ModelScript::from_bytes(source, SyntaxMode::Strict, Default::default())?;
+    let script = ModelScript::from_bytes(source, Default::default())?;
     assert_eq!(script.model_name.as_deref(), Some(b"EXAMPLE".as_slice()));
     Ok(())
 }

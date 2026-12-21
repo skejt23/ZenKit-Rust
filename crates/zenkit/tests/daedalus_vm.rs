@@ -1517,6 +1517,84 @@ fn vm_of(script: &Script) -> Vm<'_> {
     .unwrap()
 }
 
+#[test]
+fn int_pops_take_an_instance_as_its_symbol_index_only_when_enabled() {
+    // F: PUSHVI I; RSR (F returns int; I is an instance)
+    // P: PUSHVI I; BL G; RSR.  E: PUSHVI I; BE EXT; RSR
+    // G(var int X): X = arg; return X
+    let mut code = Vec::new();
+    op(&mut code, 67, 2);
+    code.push(60);
+    op(&mut code, 67, 2);
+    op(&mut code, 61, 28);
+    code.push(60);
+    op(&mut code, 67, 2);
+    op(&mut code, 62, 7);
+    code.push(60);
+    op(&mut code, 65, 6);
+    code.push(9);
+    op(&mut code, 65, 6);
+    code.push(60);
+    let script = program(
+        vec![
+            sym(b"F", 5, 0, 3, 2, &0u32.to_le_bytes(), -1),
+            sym(b"C", 4, 0, 0, 0, &0u32.to_le_bytes(), -1),
+            sym(b"I", 7, 0, 1, 0, &5u32.to_le_bytes(), 1),
+            sym(b"P", 5, 0, 3, 2, &6u32.to_le_bytes(), -1),
+            sym(b"E", 5, 0, 3, 2, &17u32.to_le_bytes(), -1),
+            sym(b"G", 5, 1, 3, 2, &28u32.to_le_bytes(), -1),
+            sym(b"G.X", 2, 1, 0, 0, &0u32.to_le_bytes(), -1),
+            sym(b"EXT", 5, 1, 11, 2, &u32::MAX.to_le_bytes(), -1),
+            sym(b"EXT.V", 2, 1, 0, 0, &0u32.to_le_bytes(), -1),
+        ],
+        code,
+    );
+    struct Echo;
+    impl Host for Echo {
+        type Error = Infallible;
+        fn call(
+            &mut self,
+            _: &mut HostContext<'_, '_>,
+            call: HostCall,
+        ) -> VmResult<HostReturn, Self::Error> {
+            let [Argument::Value(v)] = call.arguments else {
+                panic!()
+            };
+            Ok(HostReturn::Value(Value::Int(v.as_int()?)))
+        }
+    }
+    let mut vm = vm_of(&script);
+    vm.register_external(
+        id(&script, 7),
+        0,
+        &[Parameter::Value(DataType::Int)],
+        DataType::Int,
+    )
+    .unwrap();
+    // As a result, as an integer parameter and as a typed external's argument.
+    let run = |vm: &mut Vm<'_>| {
+        let [f, p, e] = [0, 3, 4].map(|f| {
+            vm.call(&mut Echo, id(&script, f), Vec::new())
+                .map(|v| v.unwrap().as_int().unwrap())
+                .map_err(|e| e.fault.kind)
+        });
+        assert_eq!((p, e), (f, f));
+        f
+    };
+    assert_eq!(run(&mut vm), Err(FaultKind::WrongType));
+    vm.set_int_pops_accept_instances(true);
+    assert_eq!(run(&mut vm), Ok(0));
+    let class = vm.register_opaque(id(&script, 1)).unwrap();
+    vm.allocate_opaque(id(&script, 2), class).unwrap();
+    assert_eq!(run(&mut vm), Ok(2));
+    // An unbound instance has no symbol index.
+    let transient = vm.allocate_transient(HostKey(1)).unwrap();
+    vm.push(Value::Instance(Some(transient))).unwrap();
+    assert_eq!(vm.pop_int(&mut NoHost).unwrap(), 0);
+    vm.set_int_pops_accept_instances(false);
+    assert_eq!(run(&mut vm), Err(FaultKind::WrongType));
+}
+
 /// F: PUSHI 7; BL G; RSR.  G(var int X): X = arg; return X + 1.
 /// CALL(var int ID): PUSHI 0; RSR (only ever overridden).  EXT(var int): external.
 /// HELD: a function variable.
@@ -1960,4 +2038,45 @@ fn own_variables_are_restored_after_a_call_and_returned_as_its_values() {
             assert_eq!(vm.pop_reference().is_ok(), ty == 3);
         }
     }
+}
+
+#[test]
+fn interned_transients_keep_one_identity_per_host_key() {
+    let script = program(
+        vec![sym(b"F", 5, 0, 1, 0, &0u32.to_le_bytes(), -1)],
+        vec![60],
+    );
+    let mut vm = vm_of(&script);
+    let a = vm.intern_transient(HostKey(0x1000)).unwrap();
+    let b = vm.intern_transient(HostKey(0x2000)).unwrap();
+    assert_ne!(a, b);
+    assert_eq!(vm.intern_transient(HostKey(0x1000)).unwrap(), a);
+    assert_eq!(vm.state().instance_count(), 2);
+    assert_eq!(
+        vm.state().instance_backend(a).unwrap(),
+        InstanceBackend::Transient(HostKey(0x1000))
+    );
+    // Plain allocation stays separate and is never handed out by interning.
+    let c = vm.allocate_transient(HostKey(0x3000)).unwrap();
+    assert_ne!(vm.intern_transient(HostKey(0x3000)).unwrap(), c);
+    assert_eq!(vm.state().instance_count(), 4);
+}
+
+#[test]
+fn code_index_scans_forward_from_an_instruction_boundary() {
+    let script = dispatch_script();
+    let vm = vm_of(&script);
+    let g = script.get(id(&script, 1)).unwrap().address().unwrap() as u32;
+    let body: Vec<_> = vm
+        .code()
+        .decoded()
+        .instructions_from(g)
+        .unwrap()
+        .take_while(|i| i.op != daedalus::Opcode::Rsr)
+        .map(|i| i.op)
+        .collect();
+    use daedalus::Opcode::*;
+    assert_eq!(body, [Pushv, Movi, Pushv, Pushi, Add]);
+    assert_eq!(vm.code().decoded().instructions_from(g).unwrap().len(), 8);
+    assert!(vm.code().decoded().instructions_from(g + 1).is_err());
 }

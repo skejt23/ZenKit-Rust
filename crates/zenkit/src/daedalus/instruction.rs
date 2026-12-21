@@ -429,6 +429,26 @@ impl<'a> DecodedCode<'a> {
                 .expect("immutable complete decoded index")
         })
     }
+    /// The instructions from the one starting at `offset` to the end of the code,
+    /// for scanning forward from a function's address or a known position.
+    /// Fails like [`Self::instruction_at`] when `offset` is not a boundary.
+    pub fn instructions_from(
+        &self,
+        offset: u32,
+    ) -> Result<impl ExactSizeIterator<Item = Instruction> + DoubleEndedIterator + FusedIterator + '_>
+    {
+        let start = self.index_of(offset).ok_or_else(|| {
+            at(
+                ErrorKind::InvalidData,
+                self.script.code_offset() + offset as usize,
+            )
+        })?;
+        Ok(self.offsets[start..].iter().map(|&offset| {
+            self.script
+                .decode_at(offset)
+                .expect("immutable complete decoded index")
+        }))
+    }
 }
 /// One validated instruction without its offset, which is kept in the index.
 /// `link` holds a resolved operand: for B and BZ the target's instruction

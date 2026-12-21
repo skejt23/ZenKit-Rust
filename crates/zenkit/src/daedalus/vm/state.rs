@@ -167,6 +167,8 @@ pub struct RuntimeState<'s> {
     /// The members of the registered classes, in registration order.
     pub(super) member_keys: Vec<MemberKey>,
     pub(super) instances: Vec<Instance>,
+    /// Transient instances by host key, filled only by [`Self::intern_transient`].
+    pub(super) interned: std::collections::HashMap<HostKey, usize>,
     pub(super) cells: usize,
     pub(super) bytes: usize,
     pub(super) limits: Limits,
@@ -197,6 +199,7 @@ impl<'s> RuntimeState<'s> {
             members: Vec::new(),
             member_keys: Vec::new(),
             instances: Vec::new(),
+            interned: std::collections::HashMap::new(),
             cells: 0,
             bytes: 0,
             limits,
@@ -714,6 +717,26 @@ impl<'s> RuntimeState<'s> {
             values: Vec::new(),
         });
         self.cells = cells;
+        Ok(id)
+    }
+    /// The transient instance for `key`: allocated as by
+    /// [`Self::allocate_transient`] on the first request, the same identity for
+    /// every later request with that key. A host that maps many short-lived
+    /// views onto a bounded set of keys (an address, a handle) so keeps the
+    /// append-only instance table from growing with every request. Instances
+    /// from [`Self::allocate_transient`] are never returned here.
+    pub fn intern_transient(&mut self, key: HostKey) -> Result<InstanceId> {
+        if let Some(&index) = self.interned.get(&key) {
+            return Ok(InstanceId {
+                owner: self.owner,
+                index,
+            });
+        }
+        self.interned
+            .try_reserve(1)
+            .map_err(|_| fault(FaultKind::Allocation))?;
+        let id = self.allocate_transient(key)?;
+        self.interned.insert(key, id.index);
         Ok(id)
     }
     fn check_instance_symbol(&self, symbol: SymbolId, class: ClassId) -> Result<()> {

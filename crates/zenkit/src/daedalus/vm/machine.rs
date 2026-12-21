@@ -74,6 +74,8 @@ pub struct Vm<'s> {
     /// Emptied callback argument buffers, one per callback nesting level
     /// reached so far, reused so a callback costs no allocation.
     pub(super) argument_buffers: Vec<Vec<Argument>>,
+    /// Integer pops accept an instance as the index of its bound symbol.
+    pub(super) instance_ints: bool,
 }
 impl fmt::Debug for Vm<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -139,6 +141,7 @@ impl<'s> Vm<'s> {
             #[cfg(test)]
             position_searches: 0,
             argument_buffers: Vec::new(),
+            instance_ints: false,
         })
     }
     pub fn into_state(self) -> RuntimeState<'s> {
@@ -150,11 +153,27 @@ impl<'s> Vm<'s> {
     pub fn script(&self) -> &'s Script {
         self.code.script()
     }
+    /// The checked code index this machine executes, for decoding instructions
+    /// (for example scanning a function's body) without building another index.
+    pub fn code(&self) -> &Executable<'s> {
+        &self.code
+    }
     pub fn policy(&self) -> Policy {
         self.policy
     }
     pub fn set_policy(&mut self, policy: Policy) {
         self.policy = policy;
+    }
+    /// Off by default. When on, an integer pop that meets an instance (a value,
+    /// or a reference to an instance variable) yields the index of the symbol
+    /// the instance is bound to, and zero for a null or unbound instance, instead
+    /// of failing with [`FaultKind::WrongType`]. This covers the integer
+    /// parameters of script functions and externals called by the script, integer
+    /// stores and integer results. The arguments of [`Self::call`] are not popped
+    /// and must still match the declared types. The setting belongs to the machine,
+    /// not to its [`RuntimeState`].
+    pub fn set_int_pops_accept_instances(&mut self, enabled: bool) {
+        self.instance_ints = enabled;
     }
     pub fn pc(&self) -> u32 {
         self.pc
@@ -278,6 +297,11 @@ impl<'s> Vm<'s> {
     }
     pub fn allocate_transient(&mut self, key: HostKey) -> Result<InstanceId> {
         let r = self.state.allocate_transient(key);
+        self.note(r)
+    }
+    /// See [`RuntimeState::intern_transient`].
+    pub fn intern_transient(&mut self, key: HostKey) -> Result<InstanceId> {
+        let r = self.state.intern_transient(key);
         self.note(r)
     }
     pub fn bind_instance(&mut self, id: InstanceId, symbol: SymbolId) -> Result<()> {
@@ -534,7 +558,23 @@ impl<'s> Vm<'s> {
             return Ok(0);
         }
         let (v, symbol) = self.pop_value_with_symbol(host)?;
+        if self.instance_ints
+            && let Value::Instance(instance) = v
+        {
+            return Ok(self.instance_symbol_index(instance)?);
+        }
         Ok(v.as_int().map_err(|e| e.extracted(symbol))?)
+    }
+    /// The index of the symbol an instance is bound to; zero for none.
+    fn instance_symbol_index(&self, instance: Option<InstanceId>) -> Result<i32> {
+        let Some(id) = instance else {
+            return Ok(0);
+        };
+        Ok(self
+            .state
+            .instance(id)?
+            .symbol
+            .map_or(0, |s| s.index() as i32))
     }
     #[inline]
     pub fn pop_float<H: Host>(&mut self, host: &mut H) -> VmResult<f32, H::Error> {

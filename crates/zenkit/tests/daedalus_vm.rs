@@ -760,7 +760,7 @@ fn recursive_local_snapshots_restore_grown_storage_before_return_resolution() {
             .unwrap(),
         10
     );
-    assert_eq!(host.nested, Some(10));
+    assert_eq!(host.nested, Some(20));
     assert_eq!(vm.state().runtime_count(id(&script, 1)).unwrap(), 1);
     assert_eq!(vm.state().cell_count(), cells);
 }
@@ -1505,4 +1505,142 @@ fn unobserved_default_externals_check_string_arguments_without_keeping_them() {
     assert_eq!(run(1024), (Ok(7), 0, 10));
     // The copy a kept argument would need does not fit beside the global.
     assert_eq!(run(15), (Err(FaultKind::Limit(LimitKind::Strings)), 0, 10));
+}
+
+#[test]
+fn own_variables_are_restored_after_a_call_and_returned_as_its_values() {
+    fn copy(v: &Value) -> Value {
+        match v {
+            Value::Int(n) => Value::Int(*n),
+            Value::Float(n) => Value::Float(*n),
+            Value::Bytes(b) => Value::Bytes(b.clone()),
+            Value::Instance(i) => Value::Instance(*i),
+            Value::Function(n) => Value::Function(*n),
+        }
+    }
+    // R(var T P): P = arg; EXT(); return P, L or L[1]. EXT fills the local and, in the
+    // outer call, calls R again.
+    struct App<'a> {
+        r: SymbolId,
+        result: Reference,
+        values: [&'a Value; 2],
+        depth: usize,
+        inner: Option<Value>,
+    }
+    impl Host for App<'_> {
+        type Error = Infallible;
+        fn call(
+            &mut self,
+            cx: &mut HostContext<'_, '_>,
+            _: HostCall,
+        ) -> VmResult<HostReturn, Self::Error> {
+            let value = copy(self.values[self.depth]);
+            let (symbol, index) = (self.result.symbol(), self.result.index());
+            cx.vm().set_global(symbol, index, value)?;
+            if self.depth == 0 {
+                self.depth = 1;
+                let argument = Argument::Value(copy(self.values[1]));
+                self.inner = cx.call(self, self.r, vec![argument])?;
+                self.depth = 0;
+            }
+            Ok(HostReturn::Void)
+        }
+    }
+    let text = |s: &[u8]| Value::Bytes(s.to_vec());
+    // Type code, the assignment, one element's initial data and the two calls' values.
+    let word = 0u32.to_le_bytes();
+    let cases = [
+        (2, 9, &word[..], [Value::Int(1), Value::Int(5)]),
+        (1, 73, &word[..], [Value::Float(1.5), Value::Float(2.5)]),
+        (3, 70, &b"\n"[..], [text(b"outer"), text(b"the inner")]),
+        (5, 72, &word[..], [Value::Function(0), Value::Function(3)]),
+        (
+            7,
+            74,
+            &word[..],
+            [Value::Instance(None), Value::Instance(None)],
+        ),
+    ];
+    for (ty, store, data, mut values) in cases {
+        for (returned, element) in [(1u32, 0u8), (2, 0), (2, 1)] {
+            let instance = ty == 7;
+            if element == 1 && (instance || ty == 5) {
+                continue;
+            }
+            let push = if instance { 67 } else { 65 };
+            let mut code = Vec::new();
+            op(&mut code, push, 1);
+            code.push(store);
+            op(&mut code, 62, 3);
+            if element == 0 {
+                op(&mut code, push, returned);
+            } else {
+                op(&mut code, 245, returned);
+                code.push(element);
+            }
+            code.push(60);
+            let count = 1 + u32::from(element);
+            let script = program(
+                vec![
+                    sym(b"R", 5, 1, 3, ty, &word, -1),
+                    sym(b"R.P", ty, 1, 0, 0, data, -1),
+                    sym(b"R.L", ty, count, 0, 0, &data.repeat(count as usize), -1),
+                    sym(b"EXT", 5, 0, 9, 0, &u32::MAX.to_le_bytes(), -1),
+                ],
+                code,
+            );
+            let r = id(&script, 0);
+            // Room for one saved call: two parameter or local cells and their arrays.
+            let limits = Limits {
+                snapshot_cells: 3 + count as usize,
+                ..Limits::default()
+            };
+            let mut vm =
+                Vm::from_script(&script, DecodeLimits::default(), Policy::default(), limits)
+                    .unwrap();
+            vm.register_external(id(&script, 3), 0, &[], DataType::Void)
+                .unwrap();
+            vm.set_recursive_locals(r, true).unwrap();
+            if instance {
+                values = [1, 2].map(|k| Value::Instance(vm.allocate_transient(HostKey(k)).ok()));
+            }
+            let result = vm
+                .reference(id(&script, returned), usize::from(element), None)
+                .unwrap();
+            let mut app = App {
+                r,
+                result,
+                values: [&values[0], &values[1]],
+                depth: 0,
+                inner: None,
+            };
+            let mut settled = None;
+            for _ in 0..3 {
+                let argument = Argument::Value(copy(&values[0]));
+                let outer = vm.call(&mut app, r, vec![argument]).unwrap();
+                // Compared without printing: a failure names the case.
+                assert!(
+                    outer.as_ref() == Some(&values[0]) && app.inner.as_ref() == Some(&values[1]),
+                    "type {ty}, symbol {returned}[{element}]"
+                );
+                // Nothing stays charged: every call ends with the same storage.
+                let used = (vm.state().cell_count(), vm.state().string_bytes());
+                assert_eq!(*settled.get_or_insert(used), used);
+            }
+            // Two results on the stack at once are the two calls' own.
+            app.depth = 1;
+            for value in &values {
+                app.values = [value, value];
+                vm.push(copy(value)).unwrap();
+                vm.call_from_stack(&mut app, r).unwrap();
+            }
+            assert!(
+                vm.stack()
+                    .zip(&values)
+                    .all(|(e, v)| matches!(e, StackEntry::Value(e) if e == v))
+            );
+            // So a result is no assignment target; only a string is a temporary one.
+            assert_eq!(vm.pop_reference().is_ok(), ty == 3);
+        }
+    }
 }

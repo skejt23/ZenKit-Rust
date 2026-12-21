@@ -19,6 +19,9 @@ impl StackValue {
 pub(super) struct Frame {
     pub trace: FrameTrace,
     pub result: DataType,
+    /// The function's variables belong to each call of it.
+    pub own_variables: bool,
+    /// The variables an earlier running call of the function had, restored on return.
     pub locals: Vec<(SymbolId, Vec<Value>)>,
     pub local_cells: usize,
     pub local_bytes: usize,
@@ -286,6 +289,13 @@ impl<'s> Vm<'s> {
     pub fn set_access_trap(&mut self, symbol: SymbolId, enabled: bool) -> Result<()> {
         self.state.set_access_trap(symbol, enabled)
     }
+    /// Off by default. When on, the parameters and locals of the function `symbol`
+    /// belong to each call of it: a recursive call restores them on return, and a
+    /// result that names one of them is returned as the value it held when the
+    /// call returned. Such a result is no variable, so the caller cannot take it
+    /// as an assignment target or an instance reference: that fails with
+    /// [`FaultKind::WrongType`], and a write to a returned string is discarded,
+    /// like any write to a temporary string.
     pub fn set_recursive_locals(&mut self, symbol: SymbolId, enabled: bool) -> Result<()> {
         self.state.set_recursive_locals(symbol, enabled)
     }

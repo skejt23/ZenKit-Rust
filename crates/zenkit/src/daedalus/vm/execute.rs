@@ -352,10 +352,12 @@ impl<'s> Vm<'s> {
         let mut locals = Vec::new();
         let mut local_cells = 0;
         let mut local_bytes = 0;
-        if self.state.recursive_locals(symbol)?
-            && self.frames.iter().any(|f| f.trace.symbol == symbol)
-        {
-            for l in self.script().locals(symbol)? {
+        let own_variables = self.state.recursive_locals(symbol)?;
+        if own_variables && self.frames.iter().any(|f| f.trace.symbol == symbol) {
+            // Parameters are variables of the frame too: a recursive call
+            // overwrites them just as it does the locals.
+            let script = self.script();
+            for l in script.parameters(symbol)?.chain(script.locals(symbol)?) {
                 let values = &self.state.slots[l.index() as usize].values;
                 // The saved descriptor is retained even when its array is empty.
                 local_cells = checked(
@@ -392,6 +394,7 @@ impl<'s> Vm<'s> {
                 context: self.context,
             },
             result,
+            own_variables,
             locals,
             local_cells,
             local_bytes,
@@ -454,11 +457,56 @@ impl<'s> Vm<'s> {
             self.truncate_stack(base);
             self.push_stack(value)
         };
-        self.restore_locals(&mut frame);
+        let outcome = if frame.own_variables {
+            self.leave_own(&mut frame, outcome)
+        } else {
+            outcome
+        };
         self.pc = frame.trace.return_pc;
         self.ip = frame.return_ip;
         self.context = frame.trace.context;
         outcome
+    }
+    /// Ends a call whose variables are its own (see [`Vm::set_recursive_locals`]).
+    /// A result that names one of them becomes the value it holds now: the
+    /// reference would read what is restored here or what a later call writes.
+    #[cold]
+    #[inline(never)]
+    fn leave_own(&mut self, frame: &mut Frame, outcome: Result<()>) -> Result<()> {
+        let value = outcome.and_then(|()| self.returned_variable(frame));
+        // The restore releases the snapshot before the value is charged.
+        self.restore_locals(frame);
+        if let Some(value) = self.note(value)? {
+            self.stack.pop();
+            self.push(value)?;
+        }
+        Ok(())
+    }
+    /// The value of the parameter or local of `frame` that its result on top of
+    /// the stack refers to, if it refers to one.
+    fn returned_variable(&self, frame: &Frame) -> Result<Option<Value>> {
+        // Without a result the top entry belongs to the caller.
+        if frame.result == DataType::Void {
+            return Ok(None);
+        }
+        let Some(StackValue::Reference(r)) = self.stack.last() else {
+            return Ok(None);
+        };
+        let script = self.script();
+        let symbol = frame.trace.symbol;
+        let mut own = script.parameters(symbol)?.chain(script.locals(symbol)?);
+        if !own.any(|v| v.id() == r.symbol) {
+            return Ok(None);
+        }
+        // An instance pop reads the first element, whatever the index.
+        let index = if frame.result == DataType::Instance {
+            0
+        } else {
+            r.index
+        };
+        self.stacked_global(r.symbol, index)
+            .map(|v| v.try_copy(v.bytes_len()))
+            .transpose()
     }
     fn unwind(&mut self, depth: usize, base: usize, pc: u32, context: Option<InstanceId>) {
         while self.frames.len() > depth {

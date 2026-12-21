@@ -707,6 +707,17 @@ pub enum HostReturn {
     Void,
     Value(Value),
     StackHandled,
+    /// Only from a binding of [`Vm::override_raw_or_bytecode`]: the callback
+    /// left as many stack entries as it found, and the function's bytecode runs
+    /// on them instead.
+    Bytecode,
+    /// As [`Self::StackHandled`], and the script continues exactly at this
+    /// position, as after [`Recovery::Jump`]. Only from a raw override or a
+    /// default external the script called: typed callbacks, and any callback
+    /// [`Vm::invoke_from_stack`] runs, have no script position to choose and are
+    /// refused with [`FaultKind::InvalidReturn`]. A position that starts no
+    /// instruction fails the call with [`FaultKind::CodeBoundary`].
+    Jump(u32),
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Recovery {
@@ -721,6 +732,9 @@ pub enum Trap {
     Value(Value),
     Reference(Reference),
     Handled,
+    /// As [`Self::Handled`], and the script continues exactly at this position.
+    /// One that starts no instruction fails with [`FaultKind::CodeBoundary`].
+    Jump(u32),
 }
 
 /// Host ownership stays outside the VM. Every callback may explicitly reenter.

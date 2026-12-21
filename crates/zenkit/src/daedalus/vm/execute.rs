@@ -46,6 +46,7 @@ struct CallBinding {
     parameters: Arc<[Parameter]>,
     result: DataType,
     raw: bool,
+    fallthrough: bool,
 }
 
 fn returned(result: &HostReturn) -> GivenType {
@@ -53,6 +54,32 @@ fn returned(result: &HostReturn) -> GivenType {
         HostReturn::Value(value) => GivenType::Value(value.data_type()),
         HostReturn::Void => GivenType::Void,
         HostReturn::StackHandled => GivenType::StackHandled,
+        HostReturn::Bytecode => GivenType::Bytecode,
+        HostReturn::Jump(_) => GivenType::Jump,
+    }
+}
+
+/// What a raw callback may return: the position the script continues at, if not
+/// after the call.
+fn raw_target(symbol: SymbolId, result: &HostReturn) -> Result<Option<u32>> {
+    match *result {
+        HostReturn::StackHandled | HostReturn::Void => Ok(None),
+        HostReturn::Jump(pc) => Ok(Some(pc)),
+        _ => Err(refused(symbol, result)),
+    }
+}
+fn refused(symbol: SymbolId, result: &HostReturn) -> Fault {
+    fault(FaultKind::InvalidReturn).with_detail(FaultDetail::Return {
+        callable: Some(symbol),
+        expected: ReturnExpectation::StackHandledOrVoid,
+        given: returned(result),
+    })
+}
+/// Ends a call that no script instruction made: there is no position to move.
+fn without_target(symbol: SymbolId, target: Option<u32>) -> Result<()> {
+    match target {
+        Some(pc) => Err(refused(symbol, &HostReturn::Jump(pc))),
+        None => Ok(()),
     }
 }
 
@@ -224,6 +251,134 @@ impl<'s> Vm<'s> {
         }
         self.invocations -= 1;
         result
+    }
+    /// Calls `symbol` with its arguments already on the stack and leaves its
+    /// result there, dispatched as a script call is: a registered or default
+    /// external, an override of the function (typed, raw, or raw that may hand
+    /// the call back to the bytecode), or else its bytecode. Unlike
+    /// [`Self::call_from_stack`], which always runs the bytecode. On failure the
+    /// arguments and any partial result are removed; control and context are
+    /// restored either way. A function variable is refused with
+    /// [`FaultKind::WrongType`] and the stack left as it is: it declares no
+    /// parameters, and [`RuntimeState::resolve_function`] gives the function it holds.
+    pub fn invoke_from_stack<H: Host>(
+        &mut self,
+        host: &mut H,
+        symbol: SymbolId,
+    ) -> VmResult<(), H::Error> {
+        let s = self.script().get(symbol).map_err(Fault::from)?;
+        if s.data_type() == DataType::Function && !s.is_const() {
+            return Err(fault(FaultKind::WrongType)
+                .at(symbol)
+                .types(
+                    FaultOperation::Call,
+                    ExpectedType::Callable,
+                    GivenType::Symbol(s.into()),
+                )
+                .into());
+        }
+        let n = self.parameter_count(s)?;
+        let base = self.argument_base(n)?;
+        let depth = self.frames.len();
+        let pc = self.pc;
+        let ip = self.ip;
+        let context = self.context;
+        if self.invocations == 0 && self.host_depth == 0 {
+            self.fuel = self.state.limits.fuel;
+            self.terminal = None;
+        }
+        self.invocations += 1;
+        let result = (|| {
+            if s.is_external() {
+                if s.is_member() || s.data_type() != DataType::Function {
+                    return Err(fault(FaultKind::WrongType)
+                        .at(symbol)
+                        .types(
+                            FaultOperation::Call,
+                            ExpectedType::ExternalFunction,
+                            GivenType::Symbol(s.into()),
+                        )
+                        .into());
+                }
+                let binding = self.external_index(symbol);
+                let target = self.external(host, symbol, binding, pc, ip)?;
+                return Ok(without_target(symbol, target)?);
+            }
+            let over = s.address().and_then(|a| self.override_index(a as u32));
+            if let Some(i) = over {
+                let b = self.copied_binding(i, true);
+                if !b.fallthrough {
+                    let kind = if b.raw {
+                        CallKind::RawOverride
+                    } else {
+                        CallKind::Override
+                    };
+                    let target = self.invoke(host, symbol, b, kind, pc, ip)?;
+                    return Ok(without_target(symbol, target)?);
+                }
+                match self.offer_override(host, symbol, b.key)? {
+                    HostReturn::Bytecode => {}
+                    other => {
+                        return Ok(without_target(symbol, raw_target(symbol, &other)?)?);
+                    }
+                }
+            }
+            self.enter(symbol, pc, ip)?;
+            self.drive(host, depth)
+        })();
+        let result = result.map_err(|e| self.annotate(e));
+        if result.is_err() {
+            self.unwind(depth, base, pc, context);
+        }
+        self.pc = pc;
+        self.ip = ip;
+        self.context = context;
+        self.invocations -= 1;
+        result
+    }
+    /// Offers a call to a raw override that may decline it. On
+    /// [`HostReturn::Bytecode`] it left as many stack entries as it found, and
+    /// the bytecode is to run.
+    fn offer_override<H: Host>(
+        &mut self,
+        host: &mut H,
+        symbol: SymbolId,
+        key: u32,
+    ) -> VmResult<HostReturn, H::Error> {
+        let before = self.stack.len();
+        let result = self.host(host, |h, cx| {
+            h.call(
+                cx,
+                HostCall {
+                    binding: key,
+                    symbol,
+                    kind: CallKind::RawOverride,
+                    arguments: &mut [],
+                },
+            )
+        })?;
+        if matches!(result, HostReturn::Bytecode) && self.stack.len() != before {
+            return Err(fault(FaultKind::InvalidReturn)
+                .at(symbol)
+                .with_detail(FaultDetail::Counts {
+                    operation: FaultOperation::OverrideFunction,
+                    role: CountRole::Arguments,
+                    expected: before,
+                    given: self.stack.len(),
+                })
+                .into());
+        }
+        Ok(result)
+    }
+    /// Goes on after a trap or raw callback: at `target`, or else after the
+    /// current instruction. A target that starts no instruction moves nothing.
+    #[inline]
+    fn go_on(&mut self, target: Option<u32>) -> Result<Flow> {
+        let Some(pc) = target else {
+            return Ok(Flow::Next);
+        };
+        self.jump(pc)?;
+        Ok(Flow::Jump)
     }
     /// Bind and initialize an existing instance. Old symbol aliases remain valid.
     /// SELF/current context are restored even if initialization fails; data edits
@@ -628,6 +783,7 @@ impl<'s> Vm<'s> {
             parameters: Arc::clone(&b.parameters),
             result: b.result,
             raw: b.raw,
+            fallthrough: b.fallthrough,
         }
     }
     /// A cleared argument buffer for one callback; see [`Self::recycle_arguments`].
@@ -739,6 +895,8 @@ impl<'s> Vm<'s> {
         }
         Ok(bytes)
     }
+    /// Runs a bound callback. A raw one may give the position the script continues
+    /// at; a typed one returns through its frame.
     fn invoke<H: Host>(
         &mut self,
         host: &mut H,
@@ -747,7 +905,7 @@ impl<'s> Vm<'s> {
         kind: CallKind,
         next: u32,
         return_ip: usize,
-    ) -> VmResult<(), H::Error> {
+    ) -> VmResult<Option<u32>, H::Error> {
         if b.raw {
             return self.invoke_raw(host, selected, b.key, kind);
         }
@@ -789,7 +947,7 @@ impl<'s> Vm<'s> {
                 }
             }
             self.leave()?;
-            Ok(())
+            Ok(None)
         })()
         .map_err(|e| self.annotate(e));
         self.recycle_arguments(arguments);
@@ -808,7 +966,7 @@ impl<'s> Vm<'s> {
         selected: SymbolId,
         key: u32,
         kind: CallKind,
-    ) -> VmResult<(), H::Error> {
+    ) -> VmResult<Option<u32>, H::Error> {
         let result = self.host(host, |h, cx| {
             h.call(
                 cx,
@@ -820,16 +978,7 @@ impl<'s> Vm<'s> {
                 },
             )
         })?;
-        if !matches!(result, HostReturn::StackHandled | HostReturn::Void) {
-            return Err(fault(FaultKind::InvalidReturn)
-                .with_detail(FaultDetail::Return {
-                    callable: Some(selected),
-                    expected: ReturnExpectation::StackHandledOrVoid,
-                    given: returned(&result),
-                })
-                .into());
-        }
-        Ok(())
+        Ok(raw_target(selected, &result)?)
     }
     fn external<H: Host>(
         &mut self,
@@ -838,7 +987,7 @@ impl<'s> Vm<'s> {
         binding: Option<usize>,
         next: u32,
         return_ip: usize,
-    ) -> VmResult<(), H::Error> {
+    ) -> VmResult<Option<u32>, H::Error> {
         if let Some(i) = binding {
             let b = self.copied_binding(i, false);
             return self.invoke(host, symbol, b, CallKind::External, next, return_ip);
@@ -850,7 +999,7 @@ impl<'s> Vm<'s> {
         &mut self,
         host: &mut H,
         symbol: SymbolId,
-    ) -> VmResult<(), H::Error> {
+    ) -> VmResult<Option<u32>, H::Error> {
         match self.default {
             DefaultBinding::Error => Err(fault(FaultKind::MissingExternal).at(symbol).into()),
             DefaultBinding::Raw(key) => {
@@ -865,16 +1014,7 @@ impl<'s> Vm<'s> {
                         },
                     )
                 })?;
-                if !matches!(r, HostReturn::StackHandled | HostReturn::Void) {
-                    return Err(fault(FaultKind::InvalidReturn)
-                        .with_detail(FaultDetail::Return {
-                            callable: Some(symbol),
-                            expected: ReturnExpectation::StackHandledOrVoid,
-                            given: returned(&r),
-                        })
-                        .into());
-                }
-                Ok(())
+                Ok(raw_target(symbol, &r)?)
             }
             DefaultBinding::Zero(observer) => {
                 let declared = self.script().parameters(symbol).map_err(Fault::from)?;
@@ -913,18 +1053,9 @@ impl<'s> Vm<'s> {
                         if let Some(args) = &mut args {
                             args.clear();
                         }
-                        let r = r?;
-                        if !matches!(r, HostReturn::Void | HostReturn::StackHandled) {
-                            return Err(fault(FaultKind::InvalidReturn)
-                                .with_detail(FaultDetail::Return {
-                                    callable: Some(symbol),
-                                    expected: ReturnExpectation::StackHandledOrVoid,
-                                    given: returned(&r),
-                                })
-                                .into());
-                        }
+                        return Ok(raw_target(symbol, &r?)?);
                     }
-                    Ok(())
+                    Ok(None)
                 })();
                 self.temporary_bytes -= bytes;
                 if let Some(args) = args {
@@ -1001,6 +1132,7 @@ impl<'s> Vm<'s> {
                 Trap::Value(v) => self.push(v)?,
                 Trap::Reference(r) => self.push_ref(r)?,
                 Trap::Handled => {}
+                Trap::Jump(pc) => return Ok(self.go_on(Some(pc))?),
             }
         } else {
             // `reference` checked the symbol and context.
@@ -1046,17 +1178,27 @@ impl<'s> Vm<'s> {
             .id();
         if let Some(i) = self.override_index(pc) {
             let b = self.copied_binding(i, true);
+            let next = ins.offset + u32::from(ins.size());
+            if b.fallthrough {
+                let target = match self.offer_override(host, id, b.key) {
+                    Ok(HostReturn::Bytecode) => {
+                        self.enter(id, next, ip + 1)?;
+                        return Ok(Flow::Jump);
+                    }
+                    Ok(other) => raw_target(id, &other).map_err(VmError::from),
+                    Err(e) => Err(e),
+                };
+                return self.finish_raw(id, target);
+            }
             let kind = if b.raw {
                 CallKind::RawOverride
             } else {
                 CallKind::Override
             };
             let raw = b.raw;
-            let next = ins.offset + u32::from(ins.size());
             let result = self.invoke(host, id, b, kind, next, ip + 1);
             if raw {
-                self.guard_return(id, result)?;
-                Ok(Flow::Next)
+                self.finish_raw(id, result)
             } else {
                 result?;
                 Ok(Flow::Jump)
@@ -1082,12 +1224,19 @@ impl<'s> Vm<'s> {
         let result = self.external(host, id, binding, next, ip + 1);
         if framed {
             result?;
+            Ok(Flow::Jump)
         } else {
-            self.guard_return(id, result)?;
+            self.finish_raw(id, result)
         }
-        Ok(if framed { Flow::Jump } else { Flow::Next })
     }
-    fn guard_return<E>(&mut self, symbol: SymbolId, result: VmResult<(), E>) -> VmResult<(), E> {
+    /// Ends an unframed call of `symbol`. One that failed, also for the position
+    /// it asked for, leaves the default of the declared result on the stack.
+    fn finish_raw<E>(
+        &mut self,
+        symbol: SymbolId,
+        target: VmResult<Option<u32>, E>,
+    ) -> VmResult<Flow, E> {
+        let result = target.and_then(|t| Ok(self.go_on(t)?));
         if let Err(e) = &result
             && self.terminal.is_none()
             && !e.fault.is_terminal()

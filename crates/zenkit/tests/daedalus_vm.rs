@@ -1507,6 +1507,323 @@ fn unobserved_default_externals_check_string_arguments_without_keeping_them() {
     assert_eq!(run(15), (Err(FaultKind::Limit(LimitKind::Strings)), 0, 10));
 }
 
+fn vm_of(script: &Script) -> Vm<'_> {
+    Vm::from_script(
+        script,
+        DecodeLimits::default(),
+        Policy::default(),
+        Limits::default(),
+    )
+    .unwrap()
+}
+
+/// F: PUSHI 7; BL G; RSR.  G(var int X): X = arg; return X + 1.
+/// CALL(var int ID): PUSHI 0; RSR (only ever overridden).  EXT(var int): external.
+/// HELD: a function variable.
+fn dispatch_script() -> Script {
+    let mut code = Vec::new();
+    op(&mut code, 64, 7);
+    op(&mut code, 61, 11);
+    code.push(60);
+    // 11: G
+    op(&mut code, 65, 2);
+    code.push(9);
+    op(&mut code, 65, 2);
+    op(&mut code, 64, 1);
+    code.extend([0, 60]);
+    // 29: CALL
+    op(&mut code, 64, 0);
+    code.push(60);
+    program(
+        vec![
+            sym(b"F", 5, 0, 3, 2, &0u32.to_le_bytes(), -1),
+            sym(b"G", 5, 1, 3, 2, &11u32.to_le_bytes(), -1),
+            sym(b"G.X", 2, 1, 0, 0, &0u32.to_le_bytes(), -1),
+            sym(b"CALL", 5, 1, 3, 2, &29u32.to_le_bytes(), -1),
+            sym(b"CALL.ID", 2, 1, 0, 0, &0u32.to_le_bytes(), -1),
+            sym(b"EXT", 5, 1, 11, 2, &u32::MAX.to_le_bytes(), -1),
+            sym(b"EXT.V", 2, 1, 0, 0, &0u32.to_le_bytes(), -1),
+            sym(b"HELD", 5, 1, 0, 0, &0u32.to_le_bytes(), -1),
+        ],
+        code,
+    )
+}
+
+#[test]
+fn raw_overrides_may_hand_a_script_call_back_to_its_bytecode() {
+    let script = dispatch_script();
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Decline,
+        Handle,
+        DeclineAfterPop,
+    }
+    struct App(Mode, usize);
+    impl Host for App {
+        type Error = Infallible;
+        fn call(
+            &mut self,
+            cx: &mut HostContext<'_, '_>,
+            call: HostCall,
+        ) -> VmResult<HostReturn, Self::Error> {
+            assert_eq!(call.kind, CallKind::RawOverride);
+            self.1 += 1;
+            match self.0 {
+                Mode::Decline => Ok(HostReturn::Bytecode),
+                Mode::Handle => {
+                    let v = cx.pop_int(self)?;
+                    cx.push(Value::Int(v * 10))?;
+                    Ok(HostReturn::StackHandled)
+                }
+                Mode::DeclineAfterPop => {
+                    cx.pop_int(self)?;
+                    Ok(HostReturn::Bytecode)
+                }
+            }
+        }
+    }
+    let mut vm = vm_of(&script);
+    let (f, g) = (id(&script, 0), id(&script, 1));
+    vm.override_raw_or_bytecode(g, 3).unwrap();
+    let run = |vm: &mut Vm<'_>, mode| {
+        let mut host = App(mode, 0);
+        let r = vm
+            .call(&mut host, f, Vec::new())
+            .map(|v| v.unwrap().as_int().unwrap())
+            .map_err(|e| e.fault.kind);
+        assert_eq!(vm.stack_len(), 0);
+        (r, host.1)
+    };
+    assert_eq!(run(&mut vm, Mode::Decline), (Ok(8), 1));
+    assert_eq!(run(&mut vm, Mode::Handle), (Ok(70), 1));
+    // Declining after changing the stack is refused.
+    assert_eq!(
+        run(&mut vm, Mode::DeclineAfterPop),
+        (Err(FaultKind::InvalidReturn), 1)
+    );
+    // The same choice applies to a call dispatched from the stack.
+    for (mode, expected) in [(Mode::Decline, 8), (Mode::Handle, 70)] {
+        vm.push(Value::Int(7)).unwrap();
+        vm.invoke_from_stack(&mut App(mode, 0), g).unwrap();
+        assert_eq!(vm.pop_int(&mut NoHost).unwrap(), expected);
+        assert_eq!(vm.stack_len(), 0);
+    }
+    // Other raw bindings still refuse the hand-back.
+    vm.override_raw(g, 3).unwrap();
+    assert_eq!(
+        run(&mut vm, Mode::Decline),
+        (Err(FaultKind::InvalidReturn), 1)
+    );
+}
+
+#[test]
+fn stack_invocation_dispatches_like_a_script_call_and_call_from_stack_runs_bytecode() {
+    let script = dispatch_script();
+    let (f, g, call, ext) = (
+        id(&script, 0),
+        id(&script, 1),
+        id(&script, 3),
+        id(&script, 5),
+    );
+    const BY_ID: u32 = 1;
+    struct App;
+    impl Host for App {
+        type Error = Infallible;
+        fn call(
+            &mut self,
+            cx: &mut HostContext<'_, '_>,
+            call: HostCall,
+        ) -> VmResult<HostReturn, Self::Error> {
+            match (call.kind, call.binding) {
+                // Call by symbol index with the remaining arguments on the stack.
+                (CallKind::RawOverride, BY_ID) => {
+                    let index = cx.pop_int(self)?;
+                    let Some(target) = cx.script().symbol(index as u32).map(|s| s.id()) else {
+                        cx.push(Value::Int(0))?;
+                        return Err(Fault::new(FaultKind::InvalidHandle).into());
+                    };
+                    cx.vm().invoke_from_stack(self, target)?;
+                    Ok(HostReturn::StackHandled)
+                }
+                (CallKind::Override, _) => {
+                    let [Argument::Value(v)] = call.arguments else {
+                        panic!()
+                    };
+                    Ok(HostReturn::Value(Value::Int(v.as_int()? * 100)))
+                }
+                (CallKind::External, _) => {
+                    let [Argument::Value(v)] = call.arguments else {
+                        panic!()
+                    };
+                    Ok(HostReturn::Value(Value::Int(v.as_int()? * 2)))
+                }
+                _ => panic!(),
+            }
+        }
+    }
+    let mut vm = vm_of(&script);
+    let invoke = |vm: &mut Vm<'_>, target: SymbolId| {
+        vm.push(Value::Int(7)).unwrap();
+        vm.invoke_from_stack(&mut App, target).unwrap();
+        let v = vm.pop_int(&mut NoHost).unwrap();
+        assert_eq!((vm.stack_len(), vm.call_depth()), (0, 0));
+        v
+    };
+    // Bytecode, then a missing external, a registered one and an override.
+    assert_eq!(invoke(&mut vm, g), 8);
+    vm.push(Value::Int(7)).unwrap();
+    let e = vm.invoke_from_stack(&mut App, ext).unwrap_err();
+    assert_eq!(e.fault.kind, FaultKind::MissingExternal);
+    assert_eq!(vm.stack_len(), 0);
+    vm.register_external(ext, 0, &[Parameter::Value(DataType::Int)], DataType::Int)
+        .unwrap();
+    assert_eq!(invoke(&mut vm, ext), 14);
+    vm.override_function(g, 0, &[Parameter::Value(DataType::Int)], DataType::Int)
+        .unwrap();
+    assert_eq!(invoke(&mut vm, g), 700);
+    // call_from_stack always runs the bytecode.
+    vm.push(Value::Int(7)).unwrap();
+    vm.call_from_stack(&mut App, g).unwrap();
+    assert_eq!(vm.pop_int(&mut NoHost).unwrap(), 8);
+    // Reentrant: a raw override of CALL dispatches by symbol index.
+    vm.override_raw(call, BY_ID).unwrap();
+    vm.push(Value::Int(7)).unwrap();
+    vm.push(Value::Int(5)).unwrap();
+    vm.invoke_from_stack(&mut App, call).unwrap();
+    assert_eq!(vm.pop_int(&mut NoHost).unwrap(), 14);
+    vm.push(Value::Int(9)).unwrap();
+    vm.push(Value::Int(1)).unwrap();
+    vm.invoke_from_stack(&mut App, call).unwrap();
+    assert_eq!(vm.pop_int(&mut NoHost).unwrap(), 900);
+    // A callback that fails part way leaves neither its argument nor a result behind;
+    // the 7 below them is not its own.
+    vm.push(Value::Int(7)).unwrap();
+    vm.push(Value::Int(-1)).unwrap();
+    let e = vm.invoke_from_stack(&mut App, call).unwrap_err();
+    assert_eq!(e.fault.kind, FaultKind::InvalidHandle);
+    assert_eq!((vm.stack_len(), vm.call_depth()), (1, 0));
+    vm.pop_int(&mut NoHost).unwrap();
+    // A function variable is not run, whatever it holds.
+    let held = id(&script, 7);
+    vm.set_global(held, 0, Value::Function(1)).unwrap();
+    let e = vm.invoke_from_stack(&mut App, held).unwrap_err();
+    assert_eq!(e.fault.kind, FaultKind::WrongType);
+    // A script call reaches the same override.
+    assert_eq!(
+        vm.call(&mut App, f, Vec::new())
+            .unwrap()
+            .unwrap()
+            .as_int()
+            .unwrap(),
+        700
+    );
+}
+
+#[test]
+fn raw_callbacks_and_traps_continue_the_script_exactly_where_they_ask() {
+    // F: 0 BL SKIP; 5 PUSHI 1; 10 RSR; 11 PUSHI 2; 16 RSR
+    // SKIP: 17 RSR.  H: 18 PUSHV T; 23 PUSHI 3; 28 RSR; 29 RSR
+    // K: 30 BE EXT; 35 RSR; 36 PUSHI 5; 41 RSR
+    let mut code = Vec::new();
+    op(&mut code, 61, 17);
+    op(&mut code, 64, 1);
+    code.push(60);
+    op(&mut code, 64, 2);
+    code.extend([60, 60]);
+    op(&mut code, 65, 4);
+    op(&mut code, 64, 3);
+    code.extend([60, 60]);
+    op(&mut code, 62, 5);
+    code.push(60);
+    op(&mut code, 64, 5);
+    code.push(60);
+    let script = program(
+        vec![
+            sym(b"F", 5, 0, 3, 2, &0u32.to_le_bytes(), -1),
+            sym(b"SKIP", 5, 0, 1, 0, &17u32.to_le_bytes(), -1),
+            sym(b"H", 5, 0, 3, 2, &18u32.to_le_bytes(), -1),
+            sym(b"K", 5, 0, 3, 2, &30u32.to_le_bytes(), -1),
+            sym(b"T", 2, 1, 0, 0, &0u32.to_le_bytes(), -1),
+            sym(b"EXT", 5, 0, 11, 2, &u32::MAX.to_le_bytes(), -1),
+        ],
+        code,
+    );
+    /// Every callback asks for this position; faults are kept and skipped.
+    struct App(u32, Vec<FaultKind>);
+    impl Host for App {
+        type Error = Infallible;
+        fn call(
+            &mut self,
+            _: &mut HostContext<'_, '_>,
+            _: HostCall,
+        ) -> VmResult<HostReturn, Self::Error> {
+            Ok(HostReturn::Jump(self.0))
+        }
+        fn access_trap(
+            &mut self,
+            cx: &mut HostContext<'_, '_>,
+            _: Reference,
+        ) -> VmResult<Trap, Self::Error> {
+            cx.push(Value::Int(6))?;
+            Ok(Trap::Jump(self.0))
+        }
+        fn exception(
+            &mut self,
+            _: &mut HostContext<'_, '_>,
+            e: &VmError<Self::Error>,
+        ) -> VmResult<Recovery, Self::Error> {
+            self.1.push(e.fault.kind);
+            Ok(Recovery::Continue)
+        }
+    }
+    let run = |vm: &mut Vm<'_>, f: u32, at: u32| {
+        let mut app = App(at, Vec::new());
+        let v = vm.call(&mut app, id(&script, f), Vec::new()).unwrap();
+        (v.unwrap().as_int().unwrap(), app.1)
+    };
+    // The host has no script position to continue at.
+    let refused = |vm: &mut Vm<'_>, symbol: SymbolId| {
+        let e = vm
+            .invoke_from_stack(&mut App(11, Vec::new()), symbol)
+            .unwrap_err();
+        assert_eq!(e.fault.kind, FaultKind::InvalidReturn);
+        assert_eq!((vm.stack_len(), vm.call_depth()), (0, 0));
+    };
+    let mut vm = vm_of(&script);
+    let (f, h, k) = (0, 2, 3);
+    let (skip, ext) = (id(&script, 1), id(&script, 5));
+    vm.set_access_trap(id(&script, 4), true).unwrap();
+    // A trap keeps what it pushed. No instruction starts at 12: the asking
+    // instruction fails and the next one follows.
+    assert_eq!(run(&mut vm, h, 29), (6, vec![]));
+    assert_eq!(run(&mut vm, h, 12), (3, vec![FaultKind::CodeBoundary]));
+    for may_decline in [false, true] {
+        if may_decline {
+            vm.override_raw_or_bytecode(skip, 0).unwrap();
+        } else {
+            vm.override_raw(skip, 0).unwrap();
+        }
+        assert_eq!(run(&mut vm, f, 11), (2, vec![]));
+        assert_eq!(run(&mut vm, f, 12), (1, vec![FaultKind::CodeBoundary]));
+        refused(&mut vm, skip);
+    }
+    for observed in [false, true] {
+        if observed {
+            vm.default_external_zero(Some(0));
+        } else {
+            vm.default_external_raw(0);
+        }
+        assert_eq!(run(&mut vm, k, 36), (5, vec![]));
+        // The failed call still leaves its declared result.
+        assert_eq!(run(&mut vm, k, 12), (0, vec![FaultKind::CodeBoundary]));
+        refused(&mut vm, ext);
+    }
+    // A typed callback returns to its caller and cannot choose either.
+    vm.override_function(skip, 0, &[], DataType::Void).unwrap();
+    assert_eq!(run(&mut vm, f, 11), (1, vec![FaultKind::InvalidReturn]));
+    refused(&mut vm, skip);
+}
+
 #[test]
 fn own_variables_are_restored_after_a_call_and_returned_as_its_values() {
     fn copy(v: &Value) -> Value {

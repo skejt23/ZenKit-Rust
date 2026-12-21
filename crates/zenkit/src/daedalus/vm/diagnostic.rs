@@ -153,13 +153,16 @@ pub enum GivenType {
     Reference(DataType),
     Void,
     StackHandled,
+    Bytecode,
+    Jump,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ReturnExpectation {
     Type(DataType),
-    /// Raw callbacks manipulate the stack themselves and may return either tag.
+    /// Raw callbacks manipulate the stack themselves and may all return either tag;
+    /// some may also hand the call back to the bytecode or continue elsewhere.
     StackHandledOrVoid,
 }
 

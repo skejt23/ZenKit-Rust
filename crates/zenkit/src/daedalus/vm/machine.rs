@@ -34,6 +34,8 @@ pub(super) struct Binding {
     pub parameters: Arc<[Parameter]>,
     pub result: DataType,
     pub raw: bool,
+    /// A raw override whose callback may hand the call back to the bytecode.
+    pub fallthrough: bool,
     pub address: u32,
 }
 #[derive(Clone, Copy)]
@@ -460,6 +462,10 @@ impl<'s> Vm<'s> {
             self.temporary_bytes -= v.bytes();
         }
     }
+    /// Moves the program counter to the instruction at `pc`. Inside a raw
+    /// callback or an access trap the machine still adds the width of the
+    /// instruction it runs, so the script goes on that far after `pc`: return
+    /// [`HostReturn::Jump`] or [`Trap::Jump`] to continue exactly at a position.
     pub fn jump(&mut self, pc: u32) -> Result<()> {
         let Some(ip) = self.code.decoded().index_of(pc) else {
             return Err(
@@ -1017,6 +1023,7 @@ impl<'s> Vm<'s> {
             parameters: owned.into(),
             result: self.result_type(s)?,
             raw,
+            fallthrough: false,
             address: s.address().ok_or_else(|| fault(FaultKind::CodeBoundary))? as u32,
         })
     }
@@ -1084,6 +1091,27 @@ impl<'s> Vm<'s> {
         }
         let r = self.binding(symbol, key, &[], DataType::Void, true, true);
         let b = self.note(r)?;
+        let r = self.put_binding(b, true);
+        self.note(r)
+    }
+    /// A raw override (see [`Self::override_raw`]) for script calls whose
+    /// callback may decline the call: returning [`HostReturn::Bytecode`] runs the
+    /// function's own bytecode instead. The stack must then hold as many entries
+    /// as the callback found; the bytecode takes them as they are, so a callback
+    /// that popped an argument to look at it pushes it back. Returning
+    /// anything else completes or fails the call as for a raw override. The callback receives [`CallKind::RawOverride`].
+    pub fn override_raw_or_bytecode(&mut self, symbol: SymbolId, key: u32) -> Result<()> {
+        let s = self.script().get(symbol)?;
+        if s.is_external() {
+            return Err(fault(FaultKind::Signature).at(symbol).types(
+                FaultOperation::OverrideFunction,
+                ExpectedType::ScriptCallable,
+                GivenType::Symbol(s.into()),
+            ));
+        }
+        let r = self.binding(symbol, key, &[], DataType::Void, true, true);
+        let mut b = self.note(r)?;
+        b.fallthrough = true;
         let r = self.put_binding(b, true);
         self.note(r)
     }

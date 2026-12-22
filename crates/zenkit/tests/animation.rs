@@ -224,6 +224,10 @@ fn binary_and_source_all_collections_events() {
             let Event::Tag(t) = e else { panic!() };
             assert_eq!(t.kind() as usize, n);
         }
+        let Event::CameraTremor(tremor) = a.events[28] else {
+            panic!()
+        };
+        assert_eq!(tremor.fields, [10, -20, 30, -40]);
         assert!(s.diagnostics.is_empty());
     }
 }
@@ -630,6 +634,41 @@ fn compiled_float_indices_must_be_whole() {
         let error = ModelScript::from_msb(&bytes, Limits::default()).unwrap_err();
         assert_eq!(error.kind, ErrorKind::InvalidData);
         assert_eq!(error.offset, Some(stop + 10));
+    }
+}
+#[test]
+fn a_compiled_tremor_reach_is_the_root_of_its_stored_square() {
+    let tremor = |square: f32| {
+        let bytes = edited(MSB_EVENT_OWNERS, 0xf5aa, |v| {
+            v[4..8].copy_from_slice(&square.to_le_bytes())
+        });
+        ModelScript::from_msb(&bytes, Limits::default()).map(|s| {
+            let Some(Event::CameraTremor(t)) = s.animations[1].events.last() else {
+                panic!()
+            };
+            t.fields
+        })
+    };
+    for reach in [0, 600, 1000, 490_000, 1_000_000] {
+        let square = f64::from(reach) * f64::from(reach);
+        assert_eq!(tremor(square as f32).unwrap(), [reach, 2, 3, 4]);
+    }
+    for square in [-1., 2., f32::NAN, f32::INFINITY, 1e20] {
+        assert_eq!(tremor(square).unwrap_err().kind, ErrorKind::InvalidData);
+    }
+}
+#[test]
+fn a_repeated_skeleton_statement_is_ignored() {
+    let skeleton = |name: &[u8]| chunk(0xf300, &[&1u32.to_le_bytes()[..], name, b"\n"].concat());
+    let bytes = [skeleton(b"FIRST"), skeleton(b"SECOND"), chunk(0xffff, &[])].concat();
+    let compiled = ModelScript::from_msb(&bytes, Limits::default()).unwrap();
+    let text = b"Model(\"M\"){meshAndTree(\"FIRST\" DONT_USE_MESH) meshAndTree(\"SECOND\")}";
+    let source = ModelScript::from_mds(text, Limits::default()).unwrap();
+    for script in [compiled, source] {
+        assert_eq!(script.diagnostics[0].recovery, Recovery::RepeatedSkeleton);
+        let skeleton = script.skeleton.unwrap();
+        assert_eq!(skeleton.name, b"FIRST");
+        assert!(skeleton.disable_mesh.get());
     }
 }
 #[test]

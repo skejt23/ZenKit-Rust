@@ -6,11 +6,11 @@
 //! Source scripts have one grammar, the one the games' own scripts need: read
 //! with it, the shipped Gothic II sources give the values of their compiled
 //! scripts, apart from the compiler's own normalization (such as uppercased
-//! names and a [`CameraTremor`]'s first field) and a few malformed lines. Parentheses only separate words. Missing closing quotes and braces,
-//! unbraced events, single-slash comments, the `EMTPY_SLOT` misspelling (which,
-//! as in the games, is not `EMPTY_SLOT`), quoted attachments and statements after
-//! `aniEnum` are accepted, each recorded as a [`Diagnostic`] with its absolute
-//! offset. A caller that wants only tidy sources rejects a script whose
+//! names) and a few malformed lines. Parentheses only separate words. Missing
+//! closing quotes and braces, unbraced events, single-slash comments, the
+//! `EMTPY_SLOT` misspelling (which, as in the games, is not `EMPTY_SLOT`), quoted
+//! attachments, repeated `meshAndTree` statements and statements after `aniEnum`
+//! are accepted, each recorded as a [`Diagnostic`] with its absolute offset. A caller that wants only tidy sources rejects a script whose
 //! [`ModelScript::diagnostics`] is not empty. Numbers are finite decimal/exponent
 //! f32 literals and signed frame integers. Comments/semicolons are not tokens;
 //! parentheses are charged as tokens. Optional blend flags use the conventional
@@ -65,6 +65,9 @@ pub enum Recovery {
     /// A statement the `Model` block does not take (such as one left after the closing
     /// brace of `aniEnum`): it and the rest of the script are ignored.
     IgnoredTrailingStatements,
+    /// A further `meshAndTree` statement, in a source or a compiled script: it is ignored and
+    /// the first skeleton stays.
+    RepeatedSkeleton,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
@@ -232,9 +235,9 @@ pub struct Morph {
     pub node: Vec<u8>,
     pub compiled_values: Option<[f32; 2]>,
 }
-/// Camera tremor fields as whole numbers; compiled scripts store them as floats.
-/// The compiled first field is 1000000 where the source writes 1000, so the two
-/// readers differ there; the other fields are as written.
+/// Camera tremor fields as the source script writes them. The first is the tremor's reach:
+/// compiled scripts store it squared (1000000 for 1000), and the reader takes the root, so
+/// a negative reach loses its sign there. A stored value that is no such square is an error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CameraTremor {
     pub frame: i32,

@@ -22,6 +22,18 @@ fn whole(r: &mut Reader<'_>) -> Result<i32> {
         Err(at(ErrorKind::InvalidData, p))
     }
 }
+/// Reads a camera tremor's reach, which is compiled as its square: the root, which must be
+/// a whole number whose square is the stored value.
+fn reach(r: &mut Reader<'_>) -> Result<i32> {
+    let p = r.position();
+    let square = r.f32(CTX)?;
+    let root = square.sqrt();
+    if root.fract() == 0.0 && root * root == square && root < -(i32::MIN as f32) {
+        Ok(root as i32)
+    } else {
+        Err(at(ErrorKind::InvalidData, p))
+    }
+}
 fn event(id: u16, r: &mut Reader<'_>, b: &mut Budget) -> Result<Event> {
     let frame = r.i32(CTX)?;
     Ok(match id {
@@ -76,7 +88,7 @@ fn event(id: u16, r: &mut Reader<'_>, b: &mut Budget) -> Result<Event> {
         }),
         0xf5aa => Event::CameraTremor(CameraTremor {
             frame,
-            fields: [whole(r)?, whole(r)?, whole(r)?, whole(r)?],
+            fields: [reach(r)?, whole(r)?, whole(r)?, whole(r)?],
         }),
         _ => return Err(at(ErrorKind::Unsupported, r.position() - 4)),
     })
@@ -118,13 +130,24 @@ pub(super) fn read(r: &mut Reader<'_>, b: &mut Budget) -> Result<ModelScript> {
                 });
             }
             0xf300 => {
-                if s.skeleton.is_some() {
-                    return Err(at(ErrorKind::InvalidData, p));
-                }
-                s.skeleton = Some(Skeleton {
+                let skeleton = Skeleton {
                     disable_mesh: Bool32(c.u32(CTX)?),
                     name: line(&mut c, b)?,
-                });
+                };
+                if s.skeleton.is_none() {
+                    s.skeleton = Some(skeleton);
+                } else {
+                    let recovery = Recovery::RepeatedSkeleton;
+                    push(
+                        &mut s.diagnostics,
+                        Diagnostic {
+                            offset: p,
+                            recovery,
+                        },
+                        b,
+                        p,
+                    )?;
+                }
             }
             0xf400 => {
                 let v = line(&mut c, b)?;

@@ -600,12 +600,13 @@ impl<'a> Parser<'a, '_, '_> {
         while !self.done()? {
             let kw = self.expect(Kind::Word)?;
             if kw.raw.eq_ignore_ascii_case(b"meshAndTree") {
-                if s.skeleton.is_some() {
-                    return Err(at(ErrorKind::InvalidData, kw.offset));
-                }
                 let name = self.string()?;
                 let disable_mesh = Bool32(u32::from(self.keyword(b"DONT_USE_MESH")?));
-                s.skeleton = Some(Skeleton { name, disable_mesh });
+                if s.skeleton.is_none() {
+                    s.skeleton = Some(Skeleton { name, disable_mesh });
+                } else {
+                    self.diagnostic(kw.offset, Recovery::RepeatedSkeleton)?;
+                }
             } else if kw.raw.eq_ignore_ascii_case(b"registerMesh") {
                 let v = self.string()?;
                 push(&mut s.meshes, v, self.b, kw.offset)?;

@@ -42,6 +42,7 @@ pub struct Error {
     source: Option<std::io::Error>,
     host_path: Option<PathBuf>,
     virtual_path: Option<Vec<u8>>,
+    detail: Option<Box<str>>,
 }
 
 impl Error {
@@ -54,6 +55,7 @@ impl Error {
             source: None,
             host_path: None,
             virtual_path: None,
+            detail: None,
         }
     }
     /// Create a failure at an absolute input byte offset.
@@ -65,6 +67,7 @@ impl Error {
             source: None,
             host_path: None,
             virtual_path: None,
+            detail: None,
         }
     }
 
@@ -77,6 +80,7 @@ impl Error {
             source: Some(source),
             host_path: None,
             virtual_path: None,
+            detail: None,
         }
     }
 
@@ -97,6 +101,16 @@ impl Error {
     /// rather than allocating unbounded error context (maximum 16,705 bytes).
     pub fn virtual_path(&self) -> Option<&[u8]> {
         self.virtual_path.as_deref()
+    }
+
+    /// An assumption the reader had made about the input before it failed.
+    pub fn detail(&self) -> Option<&str> {
+        self.detail.as_deref()
+    }
+
+    pub(crate) fn with_detail(mut self, detail: String) -> Self {
+        self.detail = Some(detail.into());
+        self
     }
 
     pub(crate) fn with_host_path(mut self, path: &Path) -> Self {
@@ -131,6 +145,9 @@ impl fmt::Display for Error {
                 }
             }
             write!(f, "\"")?;
+        }
+        if let Some(detail) = &self.detail {
+            write!(f, " ({detail})")?;
         }
         if let Some(source) = &self.source {
             write!(f, ": {source}")?;

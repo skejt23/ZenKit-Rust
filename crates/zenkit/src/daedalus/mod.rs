@@ -3,8 +3,10 @@
 //! Loading preserves the version, sort table, every symbol word, string delimiter
 //! and bytecode byte. It does not execute code or infer runtime initial values for
 //! function/instance variables. Malformed relationships, sort entries and code are
-//! inspectable until a corresponding checked query is requested. Unknown symbol
-//! types fail because their payload extent is unknown.
+//! inspectable until a corresponding checked query is requested. A symbol of an
+//! unknown type is read as one without a stored value; [`Script::from_bytes`] accepts
+//! that only if the document then ends where the input does and its sort table fits the
+//! names, and its error names the symbol otherwise.
 //!
 //! Names remain bytes. [`Script::find_raw_name`] is exact; [`Script::find_name`]
 //! folds ASCII on both sides and maps a leading generated-name FF byte to `$`.
@@ -87,22 +89,25 @@ impl Default for Limits {
     }
 }
 
+/// A symbol or return type. Unknown values are preserved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-#[repr(u8)]
 pub enum DataType {
-    Void = 0,
-    Float = 1,
-    Int = 2,
-    String = 3,
-    Class = 4,
-    Function = 5,
-    Prototype = 6,
-    Instance = 7,
+    Void,
+    Float,
+    Int,
+    String,
+    Class,
+    Function,
+    Prototype,
+    Instance,
+    /// A raw value without a meaning here. The VM has no values of such a type, so an
+    /// operation that needs one fails.
+    Unknown(u32),
 }
 impl DataType {
     #[inline]
-    pub fn from_raw(raw: u32) -> Option<Self> {
-        Some(match raw {
+    pub fn from_raw(raw: u32) -> Self {
+        match raw {
             0 => Self::Void,
             1 => Self::Float,
             2 => Self::Int,
@@ -111,11 +116,21 @@ impl DataType {
             5 => Self::Function,
             6 => Self::Prototype,
             7 => Self::Instance,
-            _ => return None,
-        })
+            _ => Self::Unknown(raw),
+        }
     }
     pub fn raw(self) -> u32 {
-        self as u32
+        match self {
+            Self::Void => 0,
+            Self::Float => 1,
+            Self::Int => 2,
+            Self::String => 3,
+            Self::Class => 4,
+            Self::Function => 5,
+            Self::Prototype => 6,
+            Self::Instance => 7,
+            Self::Unknown(raw) => raw,
+        }
     }
 }
 
@@ -182,7 +197,7 @@ struct Symbol {
 impl Symbol {
     #[inline]
     fn data_type(&self) -> DataType {
-        DataType::from_raw((self.properties >> 12) & 15).unwrap()
+        DataType::from_raw((self.properties >> 12) & 15)
     }
     #[inline]
     fn count(&self) -> usize {
@@ -419,20 +434,9 @@ impl<'a> SymbolRef<'a> {
         (!self.is_member() && self.data_type() == DataType::Function).then_some(self.vary())
     }
     pub fn return_type(self) -> Result<DataType> {
-        let raw = self
-            .return_type_raw()
-            .ok_or_else(|| at(ErrorKind::WrongObjectType, self.offset()))?;
-        DataType::from_raw(raw).ok_or_else(|| {
-            at(
-                ErrorKind::Unsupported,
-                self.offset()
-                    + if let Some(s) = self.raw_name() {
-                        5 + s.raw().len()
-                    } else {
-                        4
-                    },
-            )
-        })
+        self.return_type_raw()
+            .map(DataType::from_raw)
+            .ok_or_else(|| at(ErrorKind::WrongObjectType, self.offset()))
     }
     pub fn initial_value(self) -> InitialValue<'a> {
         let sym = self.inner();
@@ -441,7 +445,7 @@ impl<'a> SymbolRef<'a> {
         }
         let words = || self.script.words(sym.data);
         match self.data_type() {
-            DataType::Void => InitialValue::None,
+            DataType::Void | DataType::Unknown(_) => InitialValue::None,
             DataType::Float => InitialValue::FloatBits(words()),
             DataType::Int => InitialValue::Integers(IntValues(words())),
             DataType::String => InitialValue::Strings(Strings {

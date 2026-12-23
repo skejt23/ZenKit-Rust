@@ -1,4 +1,8 @@
-use zenkit::{ErrorKind, daedalus::*, io::Reader};
+use zenkit::{
+    ErrorKind,
+    daedalus::{self, *},
+    io::Reader,
+};
 
 // Independent primitive wire construction. No production DAT encoder exists.
 fn word(out: &mut Vec<u8>, n: u32) {
@@ -537,8 +541,7 @@ fn unknown_function_return_type_and_nonconst_function_address_stay_inspectable()
     ));
     let f = script.symbol(0).unwrap();
     assert_eq!(f.return_type_raw(), Some(0x12345678));
-    assert_eq!(f.return_type().unwrap_err().kind, ErrorKind::Unsupported);
-    assert_eq!(f.return_type().unwrap_err().offset, Some(f.offset() + 6));
+    assert_eq!(f.return_type().unwrap(), DataType::Unknown(0x12345678));
     assert_eq!(f.address(), Some(0x87654321u32 as i32));
     assert!(script.find_address(0x87654321).is_none());
     assert_eq!(f.int_at(0).unwrap_err().kind, ErrorKind::WrongObjectType);
@@ -654,11 +657,63 @@ fn full_buffer_is_strict_prefix_read_is_atomic_and_offsets_include_parent() {
 }
 
 #[test]
-fn unknown_type_rejects_at_properties_and_const_string_parent_is_not_shifted() {
-    let bytes = dat(&[symbol(None, 0, 8 << 12, [0; 5], &[], -1)], &[0], &[]);
-    let error = Script::from_bytes(&bytes, Limits::default()).unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Unsupported);
-    assert_eq!(error.offset, Some(17));
+fn unknown_type_loads_without_a_value_only_if_the_document_lines_up() {
+    use zenkit::daedalus::vm::{FaultKind, Limits, NoHost, Parameter, Policy, Vm};
+    let build = |ty: u32, data: &[u8]| {
+        let function = symbol(
+            Some((1, b"FORMAT", 10)),
+            3,
+            5 << 12 | 11 << 16 | 1,
+            [0; 5],
+            &words(&[0]),
+            -1,
+        );
+        let symbols = [
+            function,
+            s(b"FORMAT.PAR0", ty, 0, 0, data, -1),
+            s(b"AFTER", 2, 1, 1, &words(&[7]), -1),
+            s(b"MAIN", 5, 0, 1, &words(&[0]), -1),
+        ];
+        // MAIN: push 2, call FORMAT, return.
+        dat(
+            &symbols,
+            &[2, 0, 1, 3],
+            &[64, 2, 0, 0, 0, 62, 0, 0, 0, 0, 60],
+        )
+    };
+    for ty in 8..16 {
+        let script = parse(&build(ty, &[]));
+        let parameter = script.symbol(1).unwrap();
+        assert_eq!(parameter.data_type(), DataType::Unknown(ty));
+        assert_eq!(parameter.data_type().raw(), ty);
+        assert!(matches!(parameter.initial_value(), InitialValue::None));
+        assert_eq!(parameter.parent(), -1);
+        assert_eq!(script.symbol(2).unwrap().int_at(0).unwrap(), 7);
+
+        let code = script.validate_code(decode_limits()).unwrap();
+        let mut vm = Vm::new(code, Policy::default(), Limits::default()).unwrap();
+        let format = script.symbol(0).unwrap().id();
+        let parameters = [Parameter::Value(parameter.data_type())];
+        vm.register_external(format, 0, &parameters, DataType::String)
+            .unwrap();
+        let main = script.symbol(3).unwrap().id();
+        let error = vm.call(&mut NoHost, main, Vec::new()).unwrap_err();
+        assert_eq!(error.fault.kind, FaultKind::WrongType);
+    }
+    // The second case ends at the right byte, but its sort table does not fit the names.
+    let mut cut = build(9, &[]);
+    let after = cut.windows(5).position(|w| w == b"AFTER").unwrap();
+    cut.splice(after..after, *b"ZZZZ");
+    for bytes in [build(9, &words(&[1])), cut] {
+        let error = Script::from_bytes(&bytes, daedalus::Limits::default()).unwrap_err();
+        let detail = "symbol 1 \"FORMAT.PAR0\" of unknown type 9 was read without a value";
+        assert_eq!(error.detail(), Some(detail));
+        assert!(error.to_string().ends_with(&format!("({detail})")));
+    }
+}
+
+#[test]
+fn const_string_parent_is_not_shifted() {
     let bytes = dat(&[s(b"STR", 3, 1, 1, b"text\r", 10)], &[0], &[]);
     let script = parse(&bytes);
     assert_eq!(script.symbol(0).unwrap().parent(), 10);

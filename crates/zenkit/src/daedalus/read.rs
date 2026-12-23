@@ -11,34 +11,54 @@ impl Script {
             return Err(at(ErrorKind::LimitExceeded, 0));
         }
         let mut r = Reader::new(bytes);
-        let value = Self::read(&mut r, limits)?;
-        if r.remaining() != 0 {
-            return Err(at(ErrorKind::InvalidData, r.position()));
-        }
-        Ok(value)
+        Self::read_document(&mut r, limits, true)
     }
     /// Read one prefix, committing the input cursor only after complete success.
     /// All errors preserve the caller's cursor and retain absolute input offsets.
     /// Const-string parent words use the documented grammar, without
     /// heuristic whitespace shifting or fallback extra-word consumption.
     pub fn read(reader: &mut Reader<'_>, limits: Limits) -> Result<Self> {
+        Self::read_document(reader, limits, false)
+    }
+    /// `whole` rejects input after the document.
+    fn read_document(reader: &mut Reader<'_>, limits: Limits, whole: bool) -> Result<Self> {
         let offset = reader.position();
         let cap = limits.bytes.min(limits.copied_bytes);
         let mut probe = reader.clone();
         let span = probe.take_bytes(probe.remaining().min(cap), CTX)?;
         let mut r = reader.clone().substream(span.len(), CTX)?;
-        let result = Self::parse(&mut r, span, offset, limits);
+        let mut unknown = None;
+        let mut result = Self::parse(&mut r, span, offset, limits, &mut unknown);
+        if whole && result.is_ok() && r.remaining() != 0 {
+            result = Err(at(ErrorKind::InvalidData, r.position()));
+        }
+        if whole && unknown.is_some() {
+            // Reading a symbol too long or too short cuts the next name differently and
+            // can still end at the right byte, but the names then leave their order.
+            result = result.and_then(|v| v.validate_sort_table(limits.symbols).map(|()| v));
+        }
         let value = result.map_err(|e| {
-            if e.kind == ErrorKind::UnexpectedEof && reader.remaining() > cap {
+            let e = if e.kind == ErrorKind::UnexpectedEof && reader.remaining() > cap {
                 at(ErrorKind::LimitExceeded, e.offset.unwrap_or(offset))
             } else {
                 e
+            };
+            match unknown {
+                Some(detail) => e.with_detail(detail),
+                None => e,
             }
         })?;
         reader.take_bytes(value.byte_len(), CTX)?;
         Ok(value)
     }
-    fn parse(r: &mut Reader<'_>, input: &[u8], offset: usize, limits: Limits) -> Result<Self> {
+    /// `unknown` receives a description of the first symbol whose extent is assumed.
+    fn parse(
+        r: &mut Reader<'_>,
+        input: &[u8],
+        offset: usize,
+        limits: Limits,
+        unknown: &mut Option<String>,
+    ) -> Result<Self> {
         let version = r.u8(CTX)?;
         let count_offset = r.position();
         let count = r.u32(CTX)? as usize;
@@ -62,7 +82,7 @@ impl Script {
         let mut strings = Vec::new();
         let mut values = 0usize;
         let mut indexes = 0usize;
-        for _ in 0..count {
+        for index in 0..count {
             let start = r.position() - offset;
             let name_marker = r.u32(CTX)?;
             let name = if name_marker == 0 {
@@ -73,8 +93,7 @@ impl Script {
             let vary = r.u32(CTX)?;
             let property_offset = r.position();
             let properties = r.u32(CTX)?;
-            let ty = DataType::from_raw((properties >> 12) & 15)
-                .ok_or_else(|| at(ErrorKind::Unsupported, property_offset))?;
+            let ty = DataType::from_raw((properties >> 12) & 15);
             let mut source = [0; 5];
             for word in &mut source {
                 *word = r.u32(CTX)?;
@@ -84,13 +103,23 @@ impl Script {
                 0
             } else {
                 match ty {
-                    DataType::Void => 0,
+                    DataType::Void | DataType::Unknown(_) => 0,
                     DataType::Float | DataType::Int | DataType::String => {
                         (properties & 0xfff) as usize
                     }
                     _ => 1,
                 }
             };
+            if let DataType::Unknown(raw) = ty
+                && !member
+                && unknown.is_none()
+            {
+                let name = name.map_or(&[][..], |s| &input[s.range()]);
+                *unknown = Some(format!(
+                    "symbol {index} \"{}\" of unknown type {raw} was read without a value",
+                    name.escape_ascii()
+                ));
+            }
             values = values
                 .checked_add(n)
                 .filter(|n| *n <= limits.values)

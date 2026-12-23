@@ -937,7 +937,10 @@ impl<'s> Vm<'s> {
                 ));
             }
             let t = s.return_type()?;
-            if matches!(t, DataType::Void | DataType::Class | DataType::Prototype) {
+            if matches!(
+                t,
+                DataType::Void | DataType::Class | DataType::Prototype | DataType::Unknown(_)
+            ) {
                 return Err(fault(FaultKind::Signature).at(s.id()).types(
                     FaultOperation::Return,
                     ExpectedType::ReturnValue,

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 skejt23 (ZenKit Rust port)
 // Copyright (c) 2021-2024 GothicKit Contributors.
 // SPDX-License-Identifier: MIT
-use super::machine::{DefaultBinding, Frame, StackValue};
+use super::machine::{Binding, DefaultBinding, Frame, StackValue};
 use super::*;
 enum Flow {
     Next,
@@ -43,10 +43,28 @@ impl Parameters {
 struct CallBinding {
     symbol: SymbolId,
     key: u32,
-    parameters: Arc<[Parameter]>,
+    /// None for a raw binding, whose callback takes its arguments itself.
+    parameters: Option<Arc<[Parameter]>>,
     result: DataType,
-    raw: bool,
     fallthrough: bool,
+}
+impl CallBinding {
+    #[inline]
+    fn of(b: &Binding) -> Self {
+        Self {
+            symbol: b.symbol,
+            key: b.key,
+            parameters: (!b.raw).then(|| Arc::clone(&b.parameters)),
+            result: b.result,
+            fallthrough: b.fallthrough,
+        }
+    }
+    fn override_kind(&self) -> CallKind {
+        match self.parameters {
+            Some(_) => CallKind::Override,
+            None => CallKind::RawOverride,
+        }
+    }
 }
 
 fn returned(result: &HostReturn) -> GivenType {
@@ -300,19 +318,14 @@ impl<'s> Vm<'s> {
                         )
                         .into());
                 }
-                let binding = self.external_index(symbol);
+                let binding = self.externals.find(symbol.index()).map(CallBinding::of);
                 let target = self.external(host, symbol, binding, pc, ip)?;
                 return Ok(without_target(symbol, target)?);
             }
-            let over = s.address().and_then(|a| self.override_index(a as u32));
-            if let Some(i) = over {
-                let b = self.copied_binding(i, true);
+            let over = s.address().and_then(|a| self.overrides.find(a as u32));
+            if let Some(b) = over.map(CallBinding::of) {
                 if !b.fallthrough {
-                    let kind = if b.raw {
-                        CallKind::RawOverride
-                    } else {
-                        CallKind::Override
-                    };
+                    let kind = b.override_kind();
                     let target = self.invoke(host, symbol, b, kind, pc, ip)?;
                     return Ok(without_target(symbol, target)?);
                 }
@@ -583,20 +596,50 @@ impl<'s> Vm<'s> {
         self.temporary_bytes -= frame.local_bytes;
     }
     fn leave(&mut self) -> Result<()> {
-        let mut frame = self
+        let frame = self
             .frames
-            .pop()
+            .last()
             .ok_or_else(|| fault(FaultKind::StackUnderflow))?;
-        let base = frame.trace.stack_base;
+        let FrameTrace {
+            symbol,
+            return_pc,
+            stack_base: base,
+            context,
+        } = frame.trace;
+        let (result, return_ip) = (frame.result, frame.return_ip);
+        let own_variables = frame.own_variables;
         let remaining = self.stack.len().saturating_sub(base);
-        let outcome = if frame.result == DataType::Void {
+        let outcome = if result == DataType::Void {
             self.truncate_stack(base);
             Ok(())
         } else if remaining == 1 {
             Ok(())
-        } else if !self.policy.repair_returns {
+        } else {
+            self.repair_result(symbol, result, base, remaining)
+        };
+        let outcome = if own_variables {
+            self.leave_own(outcome)
+        } else {
+            self.frames.truncate(self.frames.len() - 1);
+            outcome
+        };
+        self.pc = return_pc;
+        self.ip = return_ip;
+        self.context = context;
+        outcome
+    }
+    /// Leaves one result where a call returned none or more than one.
+    #[inline(never)]
+    fn repair_result(
+        &mut self,
+        symbol: SymbolId,
+        result: DataType,
+        base: usize,
+        remaining: usize,
+    ) -> Result<()> {
+        if !self.policy.repair_returns {
             Err(fault(FaultKind::InvalidReturn)
-                .at(frame.trace.symbol)
+                .at(symbol)
                 .with_detail(FaultDetail::Counts {
                     operation: FaultOperation::Return,
                     role: CountRole::ReturnStack,
@@ -604,33 +647,27 @@ impl<'s> Vm<'s> {
                     given: remaining,
                 }))
         } else if remaining == 0 {
-            let value = default_value(frame.result)?;
+            let value = default_value(result)?;
             self.push(value)
         } else {
             let value = self.stack.pop().unwrap();
             self.temporary_bytes -= value.bytes();
             self.truncate_stack(base);
             self.push_stack(value)
-        };
-        let outcome = if frame.own_variables {
-            self.leave_own(&mut frame, outcome)
-        } else {
-            outcome
-        };
-        self.pc = frame.trace.return_pc;
-        self.ip = frame.return_ip;
-        self.context = frame.trace.context;
-        outcome
+        }
     }
     /// Ends a call whose variables are its own (see [`Vm::set_recursive_locals`]).
     /// A result that names one of them becomes the value it holds now: the
     /// reference would read what is restored here or what a later call writes.
     #[cold]
     #[inline(never)]
-    fn leave_own(&mut self, frame: &mut Frame, outcome: Result<()>) -> Result<()> {
-        let value = outcome.and_then(|()| self.returned_variable(frame));
+    fn leave_own(&mut self, outcome: Result<()>) -> Result<()> {
+        let Some(mut frame) = self.frames.pop() else {
+            return outcome;
+        };
+        let value = outcome.and_then(|()| self.returned_variable(&frame));
         // The restore releases the snapshot before the value is charged.
-        self.restore_locals(frame);
+        self.restore_locals(&mut frame);
         if let Some(value) = self.note(value)? {
             self.stack.pop();
             self.push(value)?;
@@ -771,21 +808,6 @@ impl<'s> Vm<'s> {
         }
         Ok(())
     }
-    fn copied_binding(&self, index: usize, over: bool) -> CallBinding {
-        let b = if over {
-            &self.overrides[index]
-        } else {
-            &self.externals[index]
-        };
-        CallBinding {
-            symbol: b.symbol,
-            key: b.key,
-            parameters: Arc::clone(&b.parameters),
-            result: b.result,
-            raw: b.raw,
-            fallthrough: b.fallthrough,
-        }
-    }
     /// A cleared argument buffer for one callback; see [`Self::recycle_arguments`].
     fn argument_buffer(&mut self) -> Vec<Argument> {
         self.argument_buffers.pop().unwrap_or_default()
@@ -906,17 +928,17 @@ impl<'s> Vm<'s> {
         next: u32,
         return_ip: usize,
     ) -> VmResult<Option<u32>, H::Error> {
-        if b.raw {
+        let Some(parameters) = &b.parameters else {
             return self.invoke_raw(host, selected, b.key, kind);
-        }
+        };
         let depth = self.frames.len();
         let old_pc = self.pc;
         let old_context = self.context;
-        let base = self.frame_room(b.parameters.len())?;
+        let base = self.frame_room(parameters.len())?;
         self.push_frame(b.symbol, next, return_ip, base, b.result)?;
         let mut arguments = self.argument_buffer();
         let result = (|| {
-            let bytes = self.arguments(host, b.symbol, &b.parameters, Some(&mut arguments))?;
+            let bytes = self.arguments(host, b.symbol, parameters, Some(&mut arguments))?;
             let result = self.host(host, |h, cx| {
                 h.call(
                     cx,
@@ -946,18 +968,18 @@ impl<'s> Vm<'s> {
                         .into());
                 }
             }
-            self.leave()?;
-            Ok(None)
-        })()
-        .map_err(|e| self.annotate(e));
+            Ok(self.leave()?)
+        })();
         self.recycle_arguments(arguments);
-        if result.is_err() {
+        if let Err(e) = result {
+            let e = self.annotate(e);
             self.unwind(depth, base, old_pc, old_context);
             if b.result != DataType::Void && self.terminal.is_none() {
                 self.push(default_value(b.result)?)?;
             }
+            return Err(e);
         }
-        result
+        Ok(None)
     }
     #[inline(never)]
     fn invoke_raw<H: Host>(
@@ -984,12 +1006,11 @@ impl<'s> Vm<'s> {
         &mut self,
         host: &mut H,
         symbol: SymbolId,
-        binding: Option<usize>,
+        binding: Option<CallBinding>,
         next: u32,
         return_ip: usize,
     ) -> VmResult<Option<u32>, H::Error> {
-        if let Some(i) = binding {
-            let b = self.copied_binding(i, false);
+        if let Some(b) = binding {
             return self.invoke(host, symbol, b, CallKind::External, next, return_ip);
         }
         self.external_default(host, symbol)
@@ -1115,7 +1136,12 @@ impl<'s> Vm<'s> {
             Operand::Element { symbol: i, index } => (self.symbol_id(i)?, usize::from(index)),
             _ => unreachable!(),
         };
-        let reference = self.reference(id, index, self.context)?;
+        // The current context was checked when it was set; instances are never removed.
+        let reference = Reference {
+            symbol: id,
+            index,
+            context: self.context,
+        };
         if ins.op == Opcode::Pushvv && index >= self.state.runtime_count(id)? {
             return Err(fault(FaultKind::Index)
                 .at(id)
@@ -1126,16 +1152,15 @@ impl<'s> Vm<'s> {
                 })
                 .into());
         }
-        if ins.op != Opcode::Pushvv && self.state.access_trap(id)? {
+        if ins.op != Opcode::Pushvv && self.state.slots[id.index() as usize].trap {
             match self.host(host, |h, cx| h.access_trap(cx, reference))? {
-                Trap::Default => self.push_ref(reference)?,
+                Trap::Default => self.push_stack(StackValue::Reference(reference))?,
                 Trap::Value(v) => self.push(v)?,
                 Trap::Reference(r) => self.push_ref(r)?,
                 Trap::Handled => {}
                 Trap::Jump(pc) => return Ok(self.go_on(Some(pc))?),
             }
         } else {
-            // `reference` checked the symbol and context.
             self.push_stack(StackValue::Reference(reference))?;
         }
         Ok(Flow::Next)
@@ -1176,8 +1201,7 @@ impl<'s> Vm<'s> {
                 fault(FaultKind::NotFound).with_detail(FaultDetail::Address { requested: pc })
             })?
             .id();
-        if let Some(i) = self.override_index(pc) {
-            let b = self.copied_binding(i, true);
+        if let Some(b) = self.overrides.find(pc).map(CallBinding::of) {
             let next = ins.offset + u32::from(ins.size());
             if b.fallthrough {
                 let target = match self.offer_override(host, id, b.key) {
@@ -1190,14 +1214,9 @@ impl<'s> Vm<'s> {
                 };
                 return self.finish_raw(id, target);
             }
-            let kind = if b.raw {
-                CallKind::RawOverride
-            } else {
-                CallKind::Override
-            };
-            let raw = b.raw;
+            let kind = b.override_kind();
             let result = self.invoke(host, id, b, kind, next, ip + 1);
-            if raw {
+            if kind == CallKind::RawOverride {
                 self.finish_raw(id, result)
             } else {
                 result?;
@@ -1218,7 +1237,7 @@ impl<'s> Vm<'s> {
             unreachable!()
         };
         let id = self.symbol_id(i)?;
-        let binding = self.external_index(id);
+        let binding = self.externals.find(i).map(CallBinding::of);
         let framed = binding.is_some();
         let next = ins.offset + u32::from(ins.size());
         let result = self.external(host, id, binding, next, ip + 1);
@@ -1236,17 +1255,20 @@ impl<'s> Vm<'s> {
         symbol: SymbolId,
         target: VmResult<Option<u32>, E>,
     ) -> VmResult<Flow, E> {
-        let result = target.and_then(|t| Ok(self.go_on(t)?));
-        if let Err(e) = &result
-            && self.terminal.is_none()
-            && !e.fault.is_terminal()
-        {
+        let e = match target {
+            Ok(target) => match self.go_on(target) {
+                Ok(flow) => return Ok(flow),
+                Err(e) => e.into(),
+            },
+            Err(e) => e,
+        };
+        if self.terminal.is_none() && !e.fault.is_terminal() {
             let ty = self.result_type(self.script().get(symbol).map_err(Fault::from)?)?;
             if ty != DataType::Void {
                 self.push(default_value(ty)?)?;
             }
         }
-        result
+        Err(e)
     }
     fn exec_move<H: Host>(&mut self, host: &mut H, op: Opcode) -> VmResult<Flow, H::Error> {
         use Opcode::*;

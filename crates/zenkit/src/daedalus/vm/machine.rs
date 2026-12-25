@@ -36,7 +36,31 @@ pub(super) struct Binding {
     pub raw: bool,
     /// A raw override whose callback may hand the call back to the bytecode.
     pub fallthrough: bool,
-    pub address: u32,
+}
+/// The bindings of externals, by symbol index, or of overrides, by address. The sorted
+/// keys lie apart from the bindings, so a lookup touches little memory.
+#[derive(Default)]
+pub(super) struct Bindings {
+    keys: Vec<u32>,
+    list: Vec<Binding>,
+}
+impl Bindings {
+    #[inline]
+    pub fn find(&self, key: u32) -> Option<&Binding> {
+        self.keys.binary_search(&key).ok().map(|i| &self.list[i])
+    }
+    fn put(&mut self, key: u32, binding: Binding) -> Result<()> {
+        match self.keys.binary_search(&key) {
+            Ok(i) => self.list[i] = binding,
+            Err(i) => {
+                reserve(&mut self.keys, 1)?;
+                reserve(&mut self.list, 1)?;
+                self.keys.insert(i, key);
+                self.list.insert(i, binding);
+            }
+        }
+        Ok(())
+    }
 }
 #[derive(Clone, Copy)]
 pub(super) enum DefaultBinding {
@@ -54,8 +78,8 @@ pub struct Vm<'s> {
     pub(super) policy: Policy,
     pub(super) stack: Vec<StackValue>,
     pub(super) frames: Vec<Frame>,
-    pub(super) externals: Vec<Binding>,
-    pub(super) overrides: Vec<Binding>,
+    pub(super) externals: Bindings,
+    pub(super) overrides: Bindings,
     pub(super) default: DefaultBinding,
     pub(super) pc: u32,
     /// Instruction position expected at `pc`. Only a hint: every fetch checks
@@ -126,8 +150,8 @@ impl<'s> Vm<'s> {
             policy,
             stack: Vec::new(),
             frames: Vec::new(),
-            externals: Vec::new(),
-            overrides: Vec::new(),
+            externals: Bindings::default(),
+            overrides: Bindings::default(),
             default: DefaultBinding::Error,
             pc: 0,
             ip: 0,
@@ -147,14 +171,17 @@ impl<'s> Vm<'s> {
     pub fn into_state(self) -> RuntimeState<'s> {
         self.state
     }
+    #[inline]
     pub fn state(&self) -> &RuntimeState<'s> {
         &self.state
     }
+    #[inline]
     pub fn script(&self) -> &'s Script {
         self.code.script()
     }
     /// The checked code index this machine executes, for decoding instructions
     /// (for example scanning a function's body) without building another index.
+    #[inline]
     pub fn code(&self) -> &Executable<'s> {
         &self.code
     }
@@ -191,6 +218,7 @@ impl<'s> Vm<'s> {
         self.frames.iter().map(|f| f.trace)
     }
     /// All retained stack entries, oldest first, including callers' entries.
+    #[inline]
     pub fn stack(
         &self,
     ) -> impl DoubleEndedIterator<Item = StackEntry<'_>> + ExactSizeIterator + '_ {
@@ -199,6 +227,7 @@ impl<'s> Vm<'s> {
             StackValue::Reference(r) => StackEntry::Reference(*r),
         })
     }
+    #[inline]
     pub fn current_instance(&self) -> Option<InstanceId> {
         self.context
     }
@@ -229,13 +258,15 @@ impl<'s> Vm<'s> {
     }
     #[inline]
     pub(super) fn note<T>(&mut self, result: Result<T>) -> Result<T> {
-        if let Err(e) = &result
-            && e.is_terminal()
-            && (self.invocations != 0 || self.host_depth != 0)
-        {
+        result.map_err(|e| self.noted(e))
+    }
+    #[cold]
+    #[inline(never)]
+    fn noted(&mut self, e: Fault) -> Fault {
+        if e.is_terminal() && (self.invocations != 0 || self.host_depth != 0) {
             self.terminal = Some(e.kind);
         }
-        result
+        e
     }
     #[inline]
     pub(super) fn free_strings(&self) -> usize {
@@ -266,21 +297,10 @@ impl<'s> Vm<'s> {
         self.note(result)
     }
     fn function_binding_count(&self) -> usize {
-        self.externals
-            .iter()
-            .chain(&self.overrides)
+        (self.externals.list.iter())
+            .chain(&self.overrides.list)
             .map(|v| 1 + v.parameters.len())
             .sum()
-    }
-    pub(super) fn external_index(&self, symbol: SymbolId) -> Option<usize> {
-        self.externals
-            .binary_search_by_key(&symbol.index(), |b| b.symbol.index())
-            .ok()
-    }
-    pub(super) fn override_index(&self, address: u32) -> Option<usize> {
-        self.overrides
-            .binary_search_by_key(&address, |b| b.address)
-            .ok()
     }
     pub fn allocate_host(
         &mut self,
@@ -325,6 +345,7 @@ impl<'s> Vm<'s> {
     pub fn set_recursive_locals(&mut self, symbol: SymbolId, enabled: bool) -> Result<()> {
         self.state.set_recursive_locals(symbol, enabled)
     }
+    #[inline]
     pub fn set_global(&mut self, symbol: SymbolId, index: usize, value: Value) -> Result<()> {
         let old = self.state.global(symbol, index)?.bytes_len();
         let r = checked(
@@ -440,6 +461,7 @@ impl<'s> Vm<'s> {
             StackValue::Reference(_) | StackValue::Value(Value::Bytes(_))
         ))
     }
+    #[inline]
     pub fn pop_reference(&mut self) -> Result<StackReference> {
         match self.pop_stack()? {
             StackValue::Reference(r) => Ok(StackReference::Symbol(r)),
@@ -461,6 +483,7 @@ impl<'s> Vm<'s> {
     pub(super) fn stack_empty(&self) -> bool {
         self.stack.len() <= self.frames.last().map_or(0, |f| f.trace.stack_base)
     }
+    #[inline]
     pub(super) fn argument_base(&self, count: usize) -> Result<usize> {
         let floor = self.frames.last().map_or(0, |f| f.trace.stack_base);
         let base = self
@@ -480,6 +503,7 @@ impl<'s> Vm<'s> {
         self.temporary_bytes -= v.bytes();
         Ok(v)
     }
+    #[inline]
     pub(super) fn truncate_stack(&mut self, n: usize) {
         while self.stack.len() > n {
             let v = self.stack.pop().unwrap();
@@ -914,18 +938,24 @@ impl<'s> Vm<'s> {
         self.host_depth += 1;
         let result = call(host, &mut HostContext { vm: self });
         self.host_depth -= 1;
-        if let Some(kind) = self.terminal {
-            return match result {
-                Err(e) if e.fault.kind == kind => Err(e),
-                _ => Err(fault(kind).into()),
-            };
+        match result {
+            Ok(value) => match self.terminal {
+                None => Ok(value),
+                Some(kind) => Err(fault(kind).into()),
+            },
+            Err(e) => Err(self.host_failed(e)),
         }
-        if let Err(e) = &result
-            && e.fault.is_terminal()
-        {
-            self.terminal = Some(e.fault.kind);
+    }
+    #[cold]
+    #[inline(never)]
+    fn host_failed<E>(&mut self, e: VmError<E>) -> VmError<E> {
+        match self.terminal {
+            Some(kind) if e.fault.kind != kind => return fault(kind).into(),
+            Some(_) => {}
+            None if e.fault.is_terminal() => self.terminal = Some(e.fault.kind),
+            None => {}
         }
-        result
+        e
     }
     pub(super) fn result_type(&self, s: SymbolRef<'_>) -> Result<DataType> {
         if s.has_return() {
@@ -1044,9 +1074,9 @@ impl<'s> Vm<'s> {
         }
         let address = s.address().ok_or_else(|| fault(FaultKind::CodeBoundary))? as u32;
         let old = if over {
-            self.override_index(address).map(|i| &self.overrides[i])
+            self.overrides.find(address)
         } else {
-            self.external_index(symbol).map(|i| &self.externals[i])
+            self.externals.find(symbol.index())
         }
         .map_or(0, |b| 1 + b.parameters.len());
         let total = self.state.binding_count() + self.function_binding_count() - old;
@@ -1067,7 +1097,6 @@ impl<'s> Vm<'s> {
             result: self.result_type(s)?,
             raw,
             fallthrough: false,
-            address: s.address().ok_or_else(|| fault(FaultKind::CodeBoundary))? as u32,
         })
     }
     pub fn register_external(
@@ -1159,23 +1188,13 @@ impl<'s> Vm<'s> {
         self.note(r)
     }
     fn put_binding(&mut self, b: Binding, over: bool) -> Result<()> {
-        let list = if over {
-            &mut self.overrides
+        if over {
+            let address = self.script().get(b.symbol)?.address();
+            let address = address.ok_or_else(|| fault(FaultKind::CodeBoundary))?;
+            self.overrides.put(address as u32, b)
         } else {
-            &mut self.externals
-        };
-        let found =
-            list.binary_search_by_key(&if over { b.address } else { b.symbol.index() }, |v| {
-                if over { v.address } else { v.symbol.index() }
-            });
-        match found {
-            Ok(i) => list[i] = b,
-            Err(i) => {
-                reserve(list, 1)?;
-                list.insert(i, b);
-            }
+            self.externals.put(b.symbol.index(), b)
         }
-        Ok(())
     }
 
     pub fn default_external_zero(&mut self, observer: Option<u32>) {
@@ -1240,9 +1259,11 @@ impl<'s> HostContext<'_, 's> {
     pub fn vm(&mut self) -> &mut Vm<'s> {
         self.vm
     }
+    #[inline]
     pub fn state(&self) -> &RuntimeState<'s> {
         self.vm.state()
     }
+    #[inline]
     pub fn script(&self) -> &'s Script {
         self.vm.script()
     }
@@ -1275,12 +1296,14 @@ impl<'s> HostContext<'_, 's> {
     ) -> VmResult<Option<InstanceId>, H::Error> {
         self.vm.pop_instance(host)
     }
+    #[inline]
     pub fn pop_reference(&mut self) -> Result<StackReference> {
         self.vm.pop_reference()
     }
     pub fn push_stack_reference(&mut self, r: StackReference) -> Result<()> {
         self.vm.push_stack_reference(r)
     }
+    #[inline]
     pub fn current_instance(&self) -> Option<InstanceId> {
         self.vm.current_instance()
     }

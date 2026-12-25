@@ -259,6 +259,7 @@ impl<'s> RuntimeState<'s> {
         }
         self.slots[slot].values.own()
     }
+    #[inline]
     pub fn script(&self) -> &'s Script {
         self.script
     }
@@ -623,12 +624,14 @@ impl<'s> RuntimeState<'s> {
             .get(id.index)
             .ok_or_else(|| fault(FaultKind::InvalidHandle))
     }
+    #[inline]
     pub fn instance_symbol(&self, id: InstanceId) -> Result<Option<SymbolId>> {
         Ok(self.instance(id)?.symbol)
     }
     pub fn instance_class(&self, id: InstanceId) -> Result<Option<ClassId>> {
         Ok(self.instance(id)?.class)
     }
+    #[inline]
     pub fn instance_backend(&self, id: InstanceId) -> Result<InstanceBackend> {
         Ok(self.instance(id)?.backend)
     }

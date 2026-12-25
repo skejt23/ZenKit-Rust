@@ -101,6 +101,7 @@ impl Opcode {
     pub fn raw(self) -> u8 {
         self as u8
     }
+    #[inline]
     pub fn size(self) -> u8 {
         match self {
             Self::Pushvv => 6,
@@ -146,6 +147,7 @@ pub struct Instruction {
     pub operand: Operand,
 }
 impl Instruction {
+    #[inline]
     pub fn size(self) -> u8 {
         self.op.size()
     }
@@ -392,6 +394,7 @@ impl fmt::Debug for DecodedCode<'_> {
     }
 }
 impl<'a> DecodedCode<'a> {
+    #[inline]
     pub fn script(&self) -> &'a Script {
         self.script
     }
@@ -478,9 +481,11 @@ impl fmt::Debug for Executable<'_> {
     }
 }
 impl<'a> Executable<'a> {
+    #[inline]
     pub fn decoded(&self) -> &DecodedCode<'a> {
         &self.decoded
     }
+    #[inline]
     pub fn script(&self) -> &'a Script {
         self.decoded.script
     }

@@ -167,6 +167,7 @@ pub struct SymbolId {
     index: u32,
 }
 impl SymbolId {
+    #[inline]
     pub fn index(self) -> u32 {
         self.index
     }
@@ -274,6 +275,7 @@ impl Script {
     pub fn code_offset(&self) -> usize {
         self.offset + self.code.start
     }
+    #[inline]
     pub fn len(&self) -> usize {
         self.symbols.len()
     }
@@ -345,6 +347,7 @@ impl<'a> SymbolRef<'a> {
             index: self.index,
         }
     }
+    #[inline]
     pub fn index(self) -> u32 {
         self.index
     }
@@ -372,6 +375,7 @@ impl<'a> SymbolRef<'a> {
         self.raw_name()
             .is_some_and(|s| s.raw().first() == Some(&255))
     }
+    #[inline]
     pub fn vary(self) -> u32 {
         self.inner().vary
     }
@@ -414,6 +418,7 @@ impl<'a> SymbolRef<'a> {
     pub fn source_location(self) -> SourceLocation {
         self.inner().source
     }
+    #[inline]
     pub fn parent(self) -> i32 {
         self.inner().parent
     }
@@ -423,6 +428,7 @@ impl<'a> SymbolRef<'a> {
     pub fn data_offset(self) -> usize {
         self.script.offset + self.inner().data.start
     }
+    #[inline]
     pub fn member_offset(self) -> Option<u32> {
         self.is_member().then_some(self.vary())
     }
@@ -430,9 +436,11 @@ impl<'a> SymbolRef<'a> {
         (!self.is_member() && self.data_type() == DataType::Class).then_some(self.vary())
     }
     /// Raw return-type word; unknown values remain inspectable.
+    #[inline]
     pub fn return_type_raw(self) -> Option<u32> {
         (!self.is_member() && self.data_type() == DataType::Function).then_some(self.vary())
     }
+    #[inline]
     pub fn return_type(self) -> Result<DataType> {
         self.return_type_raw()
             .map(DataType::from_raw)

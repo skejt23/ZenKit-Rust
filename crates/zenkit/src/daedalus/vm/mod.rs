@@ -179,6 +179,7 @@ impl Fault {
         }
         self
     }
+    #[inline]
     pub fn is_terminal(&self) -> bool {
         matches!(
             self.kind,
@@ -395,6 +396,7 @@ pub struct InstanceId {
     index: usize,
 }
 impl InstanceId {
+    #[inline]
     pub fn index(self) -> usize {
         self.index
     }
@@ -493,6 +495,7 @@ impl fmt::Debug for Value {
     }
 }
 impl Value {
+    #[inline]
     pub fn data_type(&self) -> DataType {
         match self {
             Self::Int(_) => DataType::Int,
@@ -528,6 +531,7 @@ impl Value {
             )),
         }
     }
+    #[inline]
     pub fn as_bytes(&self) -> Result<&[u8]> {
         match self {
             Self::Bytes(v) => Ok(v),
@@ -568,6 +572,7 @@ impl Value {
         })
     }
 }
+#[inline]
 fn default_value(t: DataType) -> Result<Value> {
     Ok(match t {
         DataType::Int => Value::Int(0),
@@ -628,12 +633,15 @@ pub struct Reference {
     context: Option<InstanceId>,
 }
 impl Reference {
+    #[inline]
     pub fn symbol(self) -> SymbolId {
         self.symbol
     }
+    #[inline]
     pub fn index(self) -> usize {
         self.index
     }
+    #[inline]
     pub fn context(self) -> Option<InstanceId> {
         self.context
     }
@@ -653,6 +661,7 @@ impl fmt::Debug for StackReference {
     }
 }
 impl StackReference {
+    #[inline]
     pub fn symbol(self) -> Result<Reference> {
         match self {
             Self::Symbol(r) => Ok(r),

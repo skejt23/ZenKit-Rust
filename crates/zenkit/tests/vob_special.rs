@@ -151,6 +151,25 @@ fn independent_full_fixtures_cover_all_layouts_and_shared_visual_identity() {
 }
 
 #[test]
+fn base_touch_damage_round_trips_with_its_own_class() {
+    let damage = BaseTouchDamage {
+        damage: 100000.,
+        default_type: true,
+        repeat_delay: 0.5,
+        volume_scale: 1.,
+        collision: TouchCollision::from_raw(1),
+    };
+    for game in [GameVersion::Gothic1, GameVersion::Gothic2] {
+        for format in formats() {
+            let doc = fresh(VobKind::BaseTouchDamage(damage), game, format, false);
+            let read = reopen(&doc);
+            assert_eq!(vob(&read, 0).kind(), VobKindRef::BaseTouchDamage(&damage));
+            assert_eq!(vob(&read, 0).kind().class_name(), b"zCTouchDamage:zCVob");
+        }
+    }
+}
+
+#[test]
 fn subtype_versions_are_derived_and_wrong_versions_fail() {
     let expected = [
         (12289, 52224),

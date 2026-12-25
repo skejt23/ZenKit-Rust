@@ -183,6 +183,7 @@ vob_pools! {
         MessageFilter: MessageFilter => [MessageFilter],
         MoverController: MoverController => [MoverController],
         TouchDamage: TouchDamage => [TouchDamage],
+        BaseTouchDamage: BaseTouchDamage => [BaseTouchDamage],
         Earthquake: Earthquake => [Earthquake],
         ScreenEffect: ScreenEffect => [ScreenEffect],
         ZoneMusic: ZoneMusic => [ZoneMusic, ZoneMusicDefault],
@@ -225,6 +226,7 @@ impl Schema {
             b"zCMessageFilter:zCVob" => Self::MessageFilter,
             b"zCMoverControler:zCVob" => Self::MoverController,
             b"oCTouchDamage:zCTouchDamage:zCVob" => Self::TouchDamage,
+            b"zCTouchDamage:zCVob" => Self::BaseTouchDamage,
             b"zCEarthquake:zCVob" => Self::Earthquake,
             b"zCVobScreenFX:zCVob" => Self::ScreenEffect,
             b"oCZoneMusic:zCVob" => Self::ZoneMusic,
@@ -274,7 +276,7 @@ impl Schema {
                 }
             }
             Self::TriggerWorldStart => 52224,
-            Self::TriggerUntouch => 193,
+            Self::TriggerUntouch | Self::BaseTouchDamage => 193,
             Self::CodeMaster => 0,
             Self::Movable => 47105,
             Self::Interactive | Self::Ladder | Self::Switch | Self::Wheel => 35585,

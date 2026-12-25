@@ -70,6 +70,16 @@ pub struct TouchDamage {
     pub volume_scale: f32,
     pub collision: TouchCollision,
 }
+/// The touch damage class that names no damage types of its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BaseTouchDamage {
+    pub damage: f32,
+    /// Whether it deals the default damage type.
+    pub default_type: bool,
+    pub repeat_delay: f32,
+    pub volume_scale: f32,
+    pub collision: TouchCollision,
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Earthquake {
     pub radius: f32,

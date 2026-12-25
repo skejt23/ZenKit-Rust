@@ -63,6 +63,13 @@ pub(super) fn read(
             v.volume_scale = f.float(b"damageVolDownScale")?;
             v.collision = TouchCollision::from_raw(f.enumeration(b"damageCollType")?);
         }
+        VobKindMut::BaseTouchDamage(v) => {
+            v.damage = f.float(b"damage")?;
+            v.default_type = f.boolean(b"damageTypeDefault")?;
+            v.repeat_delay = f.float(b"damageRepeatDelaySec")?;
+            v.volume_scale = f.float(b"damageVolDownScale")?;
+            v.collision = TouchCollision::from_raw(f.enumeration(b"damageCollType")?);
+        }
         VobKindMut::Earthquake(v) => {
             v.radius = f.float(b"radius")?;
             v.duration = f.float(b"timeSec")?;
@@ -226,6 +233,13 @@ pub(super) fn write(
             w.write(b"Magic", V::Bool(v.magic))?;
             w.write(b"Point", V::Bool(v.point))?;
             w.write(b"Fall", V::Bool(v.fall))?;
+            w.write(b"damageRepeatDelaySec", V::Float(v.repeat_delay))?;
+            w.write(b"damageVolDownScale", V::Float(v.volume_scale))?;
+            w.write(b"damageCollType", V::Enum(v.collision.raw()))?;
+        }
+        VobKindRef::BaseTouchDamage(v) => {
+            w.write(b"damage", V::Float(v.damage))?;
+            w.write(b"damageTypeDefault", V::Bool(v.default_type))?;
             w.write(b"damageRepeatDelaySec", V::Float(v.repeat_delay))?;
             w.write(b"damageVolDownScale", V::Float(v.volume_scale))?;
             w.write(b"damageCollType", V::Enum(v.collision.raw()))?;

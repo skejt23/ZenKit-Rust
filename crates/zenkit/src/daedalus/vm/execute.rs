@@ -349,6 +349,59 @@ impl<'s> Vm<'s> {
         self.invocations -= 1;
         result
     }
+    /// Runs the code of the function running now from `from` on in a frame of its own, until
+    /// it returns or, with `until`, comes to that position. Its variables are the running
+    /// call's, and what a return gives stays on the stack; true when it returned. The
+    /// running call goes on where it was. For callbacks the script called: without a
+    /// running call it fails with [`FaultKind::StackUnderflow`].
+    pub fn run_part<H: Host>(
+        &mut self,
+        host: &mut H,
+        from: u32,
+        until: Option<u32>,
+    ) -> VmResult<bool, H::Error> {
+        let running = self
+            .frames
+            .last()
+            .ok_or_else(|| fault(FaultKind::StackUnderflow))?;
+        let (symbol, result) = (running.trace.symbol, running.result);
+        let base = self.frame_room(0)?;
+        let depth = self.frames.len();
+        let (pc, ip, context) = (self.pc, self.ip, self.context);
+        self.frames.push(Frame {
+            trace: FrameTrace {
+                symbol,
+                return_pc: pc,
+                stack_base: base,
+                context,
+            },
+            result,
+            own_variables: false,
+            locals: Vec::new(),
+            local_cells: 0,
+            local_bytes: 0,
+            return_ip: ip,
+        });
+        self.invocations += 1;
+        let outcome = (|| {
+            self.jump(from)?;
+            while self.frames.len() > depth {
+                if self.frames.len() == depth + 1 && Some(self.pc) == until {
+                    self.frames.truncate(depth);
+                    return Ok(false);
+                }
+                self.advance(host)?;
+            }
+            Ok(true)
+        })();
+        let outcome = outcome.map_err(|e| self.annotate(e));
+        if outcome.is_err() {
+            self.unwind(depth, base, pc, context);
+        }
+        (self.pc, self.ip, self.context) = (pc, ip, context);
+        self.invocations -= 1;
+        outcome
+    }
     /// Offers a call to a raw override that may decline it. On
     /// [`HostReturn::Bytecode`] it left as many stack entries as it found, and
     /// the bytecode is to run.
@@ -746,34 +799,40 @@ impl<'s> Vm<'s> {
     }
     fn drive<H: Host>(&mut self, host: &mut H, depth: usize) -> VmResult<(), H::Error> {
         while self.frames.len() > depth {
-            if let Some(kind) = self.terminal {
-                return Err(self.annotate(fault(kind).into()));
+            self.advance(host)?;
+        }
+        Ok(())
+    }
+    /// Executes one instruction.
+    #[inline(always)]
+    fn advance<H: Host>(&mut self, host: &mut H) -> VmResult<(), H::Error> {
+        if let Some(kind) = self.terminal {
+            return Err(self.annotate(fault(kind).into()));
+        }
+        if self.fuel == 0 {
+            self.terminal = Some(FaultKind::Limit(LimitKind::Fuel));
+            return Err(self.annotate(fault(FaultKind::Limit(LimitKind::Fuel)).into()));
+        }
+        self.fuel -= 1;
+        let ip = self.code.locate(self.ip, self.pc).map_err(Fault::from)?;
+        #[cfg(test)]
+        if ip != self.ip {
+            self.position_searches += 1;
+        }
+        let (ins, link) = self.code.step(ip);
+        self.ip = ip;
+        let result = self.execute(host, ins, ip, link);
+        match result {
+            Ok(Flow::Next) => {
+                self.pc = self
+                    .pc
+                    .checked_add(u32::from(ins.size()))
+                    .ok_or_else(|| fault(FaultKind::CodeBoundary))?;
+                self.ip = ip + 1;
             }
-            if self.fuel == 0 {
-                self.terminal = Some(FaultKind::Limit(LimitKind::Fuel));
-                return Err(self.annotate(fault(FaultKind::Limit(LimitKind::Fuel)).into()));
-            }
-            self.fuel -= 1;
-            let ip = self.code.locate(self.ip, self.pc).map_err(Fault::from)?;
-            #[cfg(test)]
-            if ip != self.ip {
-                self.position_searches += 1;
-            }
-            let (ins, link) = self.code.step(ip);
-            self.ip = ip;
-            let result = self.execute(host, ins, ip, link);
-            match result {
-                Ok(Flow::Next) => {
-                    self.pc = self
-                        .pc
-                        .checked_add(u32::from(ins.size()))
-                        .ok_or_else(|| fault(FaultKind::CodeBoundary))?;
-                    self.ip = ip + 1;
-                }
-                Ok(Flow::Jump) => {}
-                Ok(Flow::Return) => self.leave()?,
-                Err(e) => self.recover(host, ins, ip, e)?,
-            }
+            Ok(Flow::Jump) => {}
+            Ok(Flow::Return) => self.leave()?,
+            Err(e) => self.recover(host, ins, ip, e)?,
         }
         Ok(())
     }
@@ -1497,6 +1556,51 @@ mod tests {
         assert!(host.nested.is_none());
         // The division faulted twice (outer and nested run) and was continued.
         assert_eq!(vm.position_searches, 0);
+    }
+
+    /// A callback runs the rest of the function first and then the part before it.
+    struct Parts;
+    impl Host for Parts {
+        type Error = Infallible;
+        fn call(
+            &mut self,
+            cx: &mut HostContext<'_, '_>,
+            call: HostCall<'_>,
+        ) -> VmResult<HostReturn, Self::Error> {
+            if call.kind == CallKind::RawOverride {
+                let vm = cx.vm();
+                let depth = vm.call_depth();
+                assert!(vm.run_part(self, 20, None)?, "the rest returns");
+                assert!(!vm.run_part(self, 10, Some(20))?, "the part ends");
+                assert_eq!((vm.call_depth(), vm.pc()), (depth, 0));
+                return Ok(HostReturn::Jump(30));
+            }
+            Ok(HostReturn::Void)
+        }
+    }
+
+    #[test]
+    fn a_part_of_the_running_function_runs_until_it_returns_or_comes_to_its_end() {
+        // F: BL G; BL G; |10| PUSHI 1; PUSHI 2; |20| PUSHI 7; PUSHI 8; |30| RSR.  G: RSR
+        let mut code = Vec::new();
+        op(&mut code, 61, 31);
+        op(&mut code, 61, 31);
+        for n in [1, 2, 7, 8] {
+            op(&mut code, 64, n);
+        }
+        code.extend([60, 60]);
+        let script = script(&[sym(b"F", 5, 1 | 2, 2, 0), sym(b"G", 5, 1, 0, 31)], &code);
+        let [f, g] = [0, 1].map(|i| script.symbol(i).unwrap().id());
+        let mut vm = Vm::new(
+            script.validate_code(DecodeLimits::default()).unwrap(),
+            Policy::default(),
+            Limits::default(),
+        )
+        .unwrap();
+        vm.override_raw(g, 1).unwrap();
+        let result = vm.call(&mut Parts, f, Vec::new()).unwrap();
+        assert_eq!(result.and_then(|v| v.as_int().ok()), Some(2));
+        assert_eq!((vm.stack_len(), vm.call_depth()), (0, 0));
     }
 
     /// Class C, its instances I and J (initializer at 0: return) and SELF.

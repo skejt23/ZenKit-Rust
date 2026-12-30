@@ -232,6 +232,7 @@ impl Script {
             reserve(&mut offsets, 1, self.code_offset() + ins.offset as usize)?;
             offsets.push(ins.offset);
         }
+        offsets.shrink_to_fit();
         Ok(DecodedCode {
             script: self,
             offsets,

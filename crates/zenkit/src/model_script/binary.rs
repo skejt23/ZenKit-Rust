@@ -34,7 +34,20 @@ fn reach(r: &mut Reader<'_>) -> Result<i32> {
         Err(at(ErrorKind::InvalidData, p))
     }
 }
+/// What is left of a chunk, as it stands.
+fn rest(r: &mut Reader<'_>, b: &mut Budget) -> Result<Vec<u8>> {
+    let p = r.position();
+    kept(r.take_bytes(r.remaining(), CTX)?, p, b)
+}
 fn event(id: u16, r: &mut Reader<'_>, b: &mut Budget) -> Result<Event> {
+    if matches!(id, 0xf5a6..=0xf5a8 | 0xf5ab..=0xf5ae) {
+        let framed = r.remaining() >= 4;
+        return Ok(Event::Other(OtherEvent {
+            frame: framed.then(|| r.i32(CTX)).transpose()?,
+            kind: OtherKind::Chunk(id),
+            data: rest(r, b)?,
+        }));
+    }
     let frame = r.i32(CTX)?;
     Ok(match id {
         0xf5a1 | 0xf5a2 => {
@@ -107,7 +120,7 @@ pub(super) fn read(r: &mut Reader<'_>, b: &mut Budget) -> Result<ModelScript> {
             return Err(at(ErrorKind::Unsupported, p));
         }
         let (id, mut c) = chunk(r, b)?;
-        if group.is_some() && !matches!(id, 0xf5a1..=0xf5a5 | 0xf5a9 | 0xf5aa | 0xf5af) {
+        if group.is_some() && !matches!(id, 0xf5a1..=0xf5af) {
             return Err(at(ErrorKind::InvalidData, p));
         }
         match id {
@@ -202,21 +215,24 @@ pub(super) fn read(r: &mut Reader<'_>, b: &mut Budget) -> Result<ModelScript> {
                 push(&mut s.disabled_animations, v, b, p)?;
             }
             0xf590 => {
-                let v = ModelTag {
+                let mut v = ModelTag {
                     frame: Some(c.i32(CTX)?),
                     name: line(&mut c, b)?,
                     bone: line(&mut c, b)?,
+                    extra: vec![],
                 };
-                // Compiled model tags can pad the bone line with whitespace.
+                // Compiled model tags can pad their lines with whitespace.
                 // This substream ends at the declared chunk boundary.
-                let trailing_start = c.position();
-                if let Some(i) = c
-                    .take_bytes(c.remaining(), CTX)?
-                    .iter()
-                    .position(|&byte| !space(byte))
-                {
-                    return Err(at(ErrorKind::Unsupported, trailing_start + i));
+                let tail = c.clone().take_bytes(c.remaining(), CTX)?;
+                let padding = tail.iter().rev().take_while(|&&byte| space(byte)).count();
+                while c.remaining() > padding {
+                    let p = c.position();
+                    let text = line(&mut c, b)?;
+                    if !text.iter().all(|&byte| space(byte)) {
+                        push(&mut v.extra, text, b, p)?;
+                    }
                 }
+                c.take_bytes(c.remaining(), CTX)?;
                 push(&mut s.model_tags, v, b, p)?;
             }
             0xf5a0 => {
@@ -235,7 +251,7 @@ pub(super) fn read(r: &mut Reader<'_>, b: &mut Budget) -> Result<ModelScript> {
                     p,
                 )?;
             }
-            0xf5a1..=0xf5a5 | 0xf5a9 | 0xf5aa => {
+            0xf5a1..=0xf5ae => {
                 let index = owner.ok_or_else(|| at(ErrorKind::InvalidData, p))?;
                 let v = event(id, &mut c, b)?;
                 push(&mut s.animations[index].events, v, b, p)?;
@@ -342,7 +358,15 @@ pub(super) fn read(r: &mut Reader<'_>, b: &mut Budget) -> Result<ModelScript> {
                     p,
                 )?;
             }
-            _ => return Err(at(ErrorKind::Unsupported, p)),
+            ..0xf000 => return Err(at(ErrorKind::Unsupported, p)),
+            _ => {
+                let v = OtherChunk {
+                    id,
+                    offset: p,
+                    data: rest(&mut c, b)?,
+                };
+                push(&mut s.other_chunks, v, b, p)?;
+            }
         }
         finish(&c)?;
     }

@@ -9,20 +9,27 @@
 //! names) and a few malformed lines. Parentheses only separate words. Missing
 //! closing quotes and braces, unbraced events, single-slash comments, the
 //! `EMTPY_SLOT` misspelling (which, as in the games, is not `EMPTY_SLOT`), quoted
-//! attachments, repeated `meshAndTree` statements and statements after `aniEnum`
-//! are accepted, each recorded as a [`Diagnostic`] with its absolute offset. A caller that wants only tidy sources rejects a script whose
-//! [`ModelScript::diagnostics`] is not empty. Numbers are finite decimal/exponent
+//! attachments, repeated `meshAndTree` statements, statements after `aniEnum` and
+//! unknown events without a closing parenthesis are accepted, each recorded as a
+//! [`Diagnostic`] with its absolute offset. A caller that wants only tidy sources
+//! rejects a script whose [`ModelScript::diagnostics`] is not empty. Numbers are finite decimal/exponent
 //! f32 literals and signed frame integers. Comments/semicolons are not tokens;
 //! parentheses are charged as tokens. Optional blend flags use the conventional
 //! `MREFIP.` spelling and cannot cross a closing parenthesis. Required flags
 //! retain unknown bytes, and a colon written against them (`M:`).
 //!
 //! Binary strings use exact LF or CRLF delimiters with no leading-space trimming.
-//! Model-tag chunks permit trailing ASCII whitespace after the bone line.
-//! Unknown chunks/instructions fail explicitly. MSB MAX_FPS (F510), animation
-//! sync/batch chunks (F550/F560) and PFX-ground/set-mesh/swap-mesh event chunks
-//! (F5A6/F5A7/F5A8) return Unsupported. MSB events attach to the most recent
-//! ordinary animation, including across blends, combinations and scope markers.
+//! Model-tag chunks permit trailing ASCII whitespace after their last line.
+//!
+//! An entry without a type here is kept as it stands and does not refuse the script: an
+//! event chunk (F5A6/F5A7/F5A8 and F5AB to F5AE) or an event instruction (`*name(…)`) as
+//! [`Event::Other`], any other chunk from F000 up, such as MAX_FPS (F510) and animation
+//! sync/batch (F550/F560), in [`ModelScript::other_chunks`]. Chunk ids below F000, other
+//! unknown statements of `aniEnum` and known entries with broken or surplus data fail
+//! explicitly.
+//!
+//! MSB events attach to the most recent ordinary animation, including across blends,
+//! combinations and scope markers.
 //! Events before the first animation fail explicitly; group counts remain checked.
 //! MDS event blocks attach to the animation, blend or combination that contains them.
 //!
@@ -57,6 +64,9 @@ pub enum Recovery {
     MissingBrace,
     /// Events follow their animation without braces.
     UnbracedEvents,
+    /// An event without a type of its own has no closing parenthesis: it ends before the next
+    /// event, statement or closing brace.
+    UnclosedEvent,
     /// `EMTPY_SLOT`: ignored, as the games' compiled scripts show; the sound keeps the
     /// shared slot.
     MisspelledEmptySlot,
@@ -191,6 +201,8 @@ pub struct ModelTag {
     pub frame: Option<i32>,
     pub name: Vec<u8>,
     pub bone: Vec<u8>,
+    /// The strings after the bone, such as a second bone.
+    pub extra: Vec<Vec<u8>>,
 }
 #[derive(Clone, PartialEq)]
 pub struct Sound {
@@ -243,6 +255,33 @@ pub struct CameraTremor {
     pub frame: i32,
     pub fields: [i32; 4],
 }
+/// What an [`OtherEvent`] is called in its script.
+#[derive(Clone, PartialEq, Eq)]
+pub enum OtherKind {
+    /// The id of its chunk in a compiled script.
+    Chunk(u16),
+    /// Its instruction in a source script as written, such as `*eventSwapMesh`.
+    Instruction(Vec<u8>),
+}
+impl fmt::Debug for OtherKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Chunk(id) => write!(f, "Chunk({id:#06x})"),
+            Self::Instruction(v) => write!(f, "Instruction({})", v.escape_ascii()),
+        }
+    }
+}
+/// An event this reader has no type for, kept as it stands in the script.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OtherEvent {
+    /// The number the event begins with, the frame in every event that has a type: the first
+    /// word of the chunk, or a whole number at the start of the text. None without one.
+    pub frame: Option<i32>,
+    pub kind: OtherKind,
+    /// What follows the frame: the rest of the chunk, or the text as written, without the
+    /// parentheses that enclose the whole event.
+    pub data: Vec<u8>,
+}
 #[derive(Clone, PartialEq)]
 pub enum Event {
     Tag(Tag),
@@ -252,6 +291,7 @@ pub enum Event {
     ParticleStop(ParticleStop),
     Morph(Morph),
     CameraTremor(CameraTremor),
+    Other(OtherEvent),
 }
 impl fmt::Debug for Event {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -262,6 +302,7 @@ impl fmt::Debug for Event {
             Self::ParticleStop(v) => v.fmt(f),
             Self::Morph(v) => v.fmt(f),
             Self::CameraTremor(v) => v.fmt(f),
+            Self::Other(v) => v.fmt(f),
         }
     }
 }
@@ -433,6 +474,13 @@ impl fmt::Debug for TagPayload<'_> {
 pub(crate) fn space(c: u8) -> bool {
     c.is_ascii_whitespace() || c == 0x0b
 }
+/// A copy of data without a type of its own, limited like any other string.
+fn kept(v: &[u8], p: usize, b: &mut Budget) -> Result<Vec<u8>> {
+    if v.len() > b.limits.string_bytes {
+        return Err(at(ErrorKind::LimitExceeded, p));
+    }
+    b.copy(v, Some(p))
+}
 fn parse_int(v: &[u8]) -> Result<i32> {
     std::str::from_utf8(v)
         .ok()
@@ -516,6 +564,13 @@ pub struct Marker {
     pub offset: usize,
     pub value: Option<u32>,
 }
+/// A chunk of a compiled script this reader has no type for, kept as it stands.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OtherChunk {
+    pub id: u16,
+    pub offset: usize,
+    pub data: Vec<u8>,
+}
 #[derive(Clone, Default, PartialEq)]
 pub struct ModelScript {
     pub model_name: Option<Vec<u8>>,
@@ -531,6 +586,8 @@ pub struct ModelScript {
     pub model_tags: Vec<ModelTag>,
     pub animations: Vec<Animation>,
     pub diagnostics: Vec<Diagnostic>,
+    /// The chunks of a compiled script without a type of their own, in their order.
+    pub other_chunks: Vec<OtherChunk>,
 }
 impl ModelScript {
     /// Read a complete script, selecting its format from the first word.
@@ -589,6 +646,8 @@ compact!(Sound,"Sound","name_bytes"=>name);
 compact!(Particle,"Particle","name_bytes"=>name,"position_bytes"=>position);
 compact!(Morph,"Morph","animation_bytes"=>animation,"node_bytes"=>node);
 compact!(Tag,"Tag","name_bytes"=>name,"arguments"=>arguments);
+compact!(OtherEvent,"OtherEvent","data_bytes"=>data);
+compact!(OtherChunk,"OtherChunk","data_bytes"=>data);
 compact!(Root,"ScriptRoot","path_bytes"=>path);
 compact!(Source,"ScriptSource","path_bytes"=>path);
 compact!(ModelScript,"ModelScript","animations"=>animations,"aliases"=>aliases,"blends"=>blends,"combinations"=>combinations,"diagnostics"=>diagnostics);

@@ -11,7 +11,7 @@ Tested on Windows x64 with Rust 1.99.0.
 | Materials, fonts and TEX textures | `material`, `font`, `texture` | Read and write; texture conversion and DDS export; no mip or palette generation |
 | Meshes and models | `mesh` | Read and write; embedded material writers emit BINARY archives only |
 | MAN animations and MMB morphs | `animation`, `morph` | Read only |
-| MDS source and MSB model scripts | `model_script` | Read only; no compiler; some MSB chunks are unsupported |
+| MDS source and MSB model scripts | `model_script` | Read only; no compiler; unknown events and MSB chunks are kept raw |
 | Cutscenes, VOBs, worlds and waypoint graphs | `cutscene`, `vob`, `world` | Read and write supported schemas |
 | Save metadata/state and directories | `savegame` | Read, edit and write; directory replacement requires exclusive access |
 | Daedalus DAT and runtime | `daedalus` | Read and inspect DAT; execute with host bindings; no DAT writer; `MOVSS` is unsupported |

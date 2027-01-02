@@ -10,6 +10,10 @@ enum Kind {
     Left,
     Right,
     Colon,
+    /// Parentheses, and a byte without a meaning: tokens inside an unknown event alone.
+    Open,
+    Close,
+    Unknown,
     Eof,
 }
 #[derive(Clone, Copy)]
@@ -19,11 +23,24 @@ struct Token<'a> {
     offset: usize,
     after_close: bool,
 }
+/// The statements that begin with a string.
+const STATEMENTS: [&[u8]; 8] = [
+    b"ani",
+    b"aniAlias",
+    b"aniBlend",
+    b"aniComb",
+    b"aniDisable",
+    b"modelTag",
+    b"meshAndTree",
+    b"registerMesh",
+];
 struct Parser<'a, 'b, 'input> {
     bytes: &'a [u8],
     base: usize,
     pos: usize,
     look: Option<Token<'a>>,
+    /// Inside an event without a type of its own.
+    unknown_event: bool,
     limits: Limits,
     b: &'b mut Budget<'input>,
     diagnostics: Vec<Diagnostic>,
@@ -51,7 +68,8 @@ impl<'a> Parser<'a, '_, '_> {
             while self.pos < self.bytes.len()
                 // Parentheses only separate words, as in the original grammar.
                 && (space(self.bytes[self.pos])
-                    || matches!(self.bytes[self.pos], b';' | b'(' | b')'))
+                    || self.bytes[self.pos] == b';'
+                    || !self.unknown_event && matches!(self.bytes[self.pos], b'(' | b')'))
             {
                 if self.bytes[self.pos] == b')' {
                     after_close = true;
@@ -98,6 +116,8 @@ impl<'a> Parser<'a, '_, '_> {
                 b'{' => Kind::Left,
                 b'}' => Kind::Right,
                 b':' => Kind::Colon,
+                b'(' => Kind::Open,
+                b')' => Kind::Close,
                 b'"' => {
                     raw_start = self.pos;
                     while self.pos < self.bytes.len()
@@ -116,6 +136,9 @@ impl<'a> Parser<'a, '_, '_> {
                             .map(|i| raw_start + i);
                         if last.is_some_and(|i| self.bytes[i] == b')') {
                             raw_end = last.unwrap();
+                            if self.unknown_event {
+                                self.pos = raw_end;
+                            }
                             self.diagnostic(offset, Recovery::ClosingParenthesisInUnclosedString)?;
                         }
                         // The compiled scripts keep no whitespace before the line end or the
@@ -156,6 +179,7 @@ impl<'a> Parser<'a, '_, '_> {
                     raw_end = self.pos;
                     Kind::Word
                 }
+                _ if self.unknown_event => Kind::Unknown,
                 _ => return Err(at(ErrorKind::InvalidData, offset)),
             };
             if raw_end - raw_start > self.limits.string_bytes {
@@ -232,6 +256,15 @@ impl<'a> Parser<'a, '_, '_> {
         } else {
             Ok(None)
         }
+    }
+    fn strings(&mut self) -> Result<Vec<Vec<u8>>> {
+        let mut strings = vec![];
+        while self.peek()?.kind == Kind::String {
+            let at = self.peek()?.offset;
+            let v = self.string()?;
+            push(&mut strings, v, self.b, at)?;
+        }
+        Ok(strings)
     }
     fn integer(&mut self) -> Result<i32> {
         let t = self.expect(Kind::Number)?;
@@ -362,12 +395,7 @@ impl<'a> Parser<'a, '_, '_> {
             let frame = self.optional_int()?.unwrap_or(0);
             let name = self.string()?;
             let p = self.peek()?.offset + 1;
-            let mut arguments = vec![];
-            while self.peek()?.kind == Kind::String {
-                let at = self.peek()?.offset;
-                let v = self.string()?;
-                push(&mut arguments, v, self.b, at)?;
-            }
+            let arguments = self.strings()?;
             let attached = self.keyword(b"ATTACH")?;
             let tag = Tag {
                 frame,
@@ -457,10 +485,103 @@ impl<'a> Parser<'a, '_, '_> {
                     self.integer()?,
                 ],
             })
+        } else if kw.raw.starts_with(b"*") {
+            Event::Other(self.other_event(kw)?)
         } else {
             return Err(at(ErrorKind::Unsupported, kw.offset));
         };
         Ok(event)
+    }
+    /// An event without a type of its own. It ends before the next entry of the script; its
+    /// text is kept as written, without the parentheses that enclose it.
+    fn other_event(&mut self, kw: Token<'a>) -> Result<OtherEvent> {
+        self.unknown_event = true;
+        let (mut parentheses, mut braces) = (0usize, 0usize);
+        let mut enclosed = false;
+        let mut frame = None;
+        let mut text: Option<(usize, usize)> = None;
+        let mut last = Kind::Word;
+        loop {
+            let before = self.pos;
+            let t = self.peek()?;
+            let start = t.offset - self.base;
+            let inside = parentheses > 0;
+            let glued =
+                start == before && matches!(last, Kind::Word | Kind::Number | Kind::Unknown);
+            if match t.kind {
+                Kind::Eof => true,
+                Kind::Left => !inside,
+                Kind::Right => braces == 0,
+                Kind::Word => self.begins_entry(t, inside, glued),
+                _ => false,
+            } {
+                break;
+            }
+            self.next()?;
+            let mut keep = true;
+            match t.kind {
+                Kind::Left => braces += 1,
+                Kind::Right => braces -= 1,
+                Kind::Open => {
+                    parentheses += 1;
+                    if frame.is_none() && text.is_none() && !enclosed {
+                        (enclosed, keep) = (true, false);
+                    }
+                }
+                Kind::Close if !inside => keep = false,
+                Kind::Close => {
+                    parentheses -= 1;
+                    if parentheses == 0 {
+                        braces = 0;
+                        keep = !std::mem::take(&mut enclosed);
+                    }
+                }
+                Kind::Number if frame.is_none() && text.is_none() => {
+                    let next = self.bytes.get(self.pos);
+                    if next.is_none_or(|&c| space(c) || b"\"();/".contains(&c)) {
+                        frame = parse_int(t.raw).ok();
+                        keep = frame.is_none();
+                    }
+                }
+                _ => {}
+            }
+            if keep {
+                text = Some((text.map_or(start, |(start, _)| start), self.pos));
+            }
+            last = t.kind;
+        }
+        self.unknown_event = false;
+        if parentheses > 0 {
+            self.diagnostic(kw.offset, Recovery::UnclosedEvent)?;
+        }
+        let (start, end) = text.unwrap_or_default();
+        Ok(OtherEvent {
+            frame,
+            kind: OtherKind::Instruction(self.b.copy(kw.raw, Some(kw.offset))?),
+            data: kept(&self.bytes[start..end], self.base + start, self.b)?,
+        })
+    }
+    /// Whether the word just read inside an unknown event begins the next entry instead:
+    /// `*name`, unless it goes on from a word or number (`a*b`) and names no `*event`; inside
+    /// parentheses a known statement with its first string, outside them any with its opening
+    /// parenthesis.
+    fn begins_entry(&self, t: Token<'a>, inside: bool, glued: bool) -> bool {
+        if let [b'*', c, ..] = t.raw {
+            let event = t.raw.get(..6);
+            return !c.is_ascii_digit()
+                && (!glued || event.is_some_and(|v| v.eq_ignore_ascii_case(b"*event")));
+        }
+        let known = STATEMENTS.iter().any(|v| t.raw.eq_ignore_ascii_case(v));
+        let mut comment = false;
+        let next = self.bytes[self.pos..].iter().find(|&&c| {
+            comment = c == b'/' || comment && !matches!(c, b'\r' | b'\n');
+            !(comment || space(c) || inside && c == b'(')
+        });
+        if inside {
+            known && next == Some(&b'"')
+        } else {
+            known || next == Some(&b'(')
+        }
     }
     fn enumeration(&mut self, s: &mut ModelScript) -> Result<()> {
         self.enter()?;
@@ -576,12 +697,14 @@ impl<'a> Parser<'a, '_, '_> {
             } else if kw.raw.eq_ignore_ascii_case(b"modelTag") {
                 let name = self.string()?;
                 let bone = self.string()?;
+                let extra = self.strings()?;
                 push(
                     &mut s.model_tags,
                     ModelTag {
                         frame: None,
                         name,
                         bone,
+                        extra,
                     },
                     self.b,
                     kw.offset,
@@ -637,6 +760,7 @@ pub(super) fn read(
         base,
         pos: 0,
         look: None,
+        unknown_event: false,
         limits,
         b,
         diagnostics: vec![],

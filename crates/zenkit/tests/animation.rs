@@ -280,7 +280,7 @@ fn compiled_model_tag_padding_preserves_fields_and_next_animation() {
     assert_eq!(animation.collision_volume_scale, 1.);
 }
 #[test]
-fn compiled_model_tag_padding_is_bounded_and_only_whitespace() {
+fn compiled_model_tag_padding_is_bounded_and_further_lines_are_kept() {
     for padding in [b"".as_slice(), b"\n\n\n", b" \t\r\n\x0b\x0c"] {
         for ending in [b"\n".as_slice(), b"\r\n"] {
             let payload = [b"DEF_HIT_LIMB\nSYNTHETIC_HAND", ending, padding].concat();
@@ -290,20 +290,27 @@ fn compiled_model_tag_padding_is_bounded_and_only_whitespace() {
             assert_eq!(script.animations[0].common.name, b"AFTER_TAG");
         }
     }
-    for (trailing, unexpected) in [
-        (b"FUTURE\n".as_slice(), 0),
-        (b"\n\tX\n", 2),
-        (b"\n\0", 1),
-        (b"\x80", 0),
-    ] {
+    let followed_by = |trailing: &[u8]| {
         let fields = b"DEF_HIT_LIMB\nSYNTHETIC_HAND\n";
         let bytes = edited(MSB_MODEL_TAG_PADDING, 0xf590, |v| {
             *v = [fields.as_slice(), trailing].concat()
         });
-        let error = ModelScript::from_msb(&bytes, Limits::default()).unwrap_err();
-        assert_eq!(error.kind, ErrorKind::Unsupported);
-        assert_eq!(error.offset, Some(6 + fields.len() + unexpected));
+        ModelScript::from_msb(&bytes, Limits::default())
+    };
+    // Further lines are kept beside the bone; a broken one is still an error.
+    let kept = followed_by(b"SECOND_HAND\r\n\n\tX\n \n").unwrap();
+    assert_eq!(kept.model_tags[0].bone, b"SYNTHETIC_HAND");
+    assert_eq!(kept.model_tags[0].extra, [&b"SECOND_HAND"[..], b"\tX"]);
+    assert_eq!(kept.animations[0].common.name, b"AFTER_TAG");
+    for (trailing, kind) in [
+        (b"\n\0\n".as_slice(), ErrorKind::InvalidData),
+        (b"SECOND_HAND", ErrorKind::UnexpectedEof),
+    ] {
+        assert_eq!(followed_by(trailing).unwrap_err().kind, kind);
     }
+    let same =
+        source("modelTag(\"DEF_HIT_LIMB\" \"SYNTHETIC_HAND\" \"SECOND_HAND\" \"\tX\")").unwrap();
+    assert!(same.model_tags[0].extra == kept.model_tags[0].extra);
     // Padding tolerance belongs to MODEL_TAG, not the shared finish check.
     let animation = parts(MSB_MODEL_TAG_PADDING)[1].clone();
     let bytes = edited(MSB_MODEL_TAG_PADDING, 0xf520, |v| v.push(b'\n'));
@@ -538,6 +545,169 @@ fn source_numeric_errors_point_at_real_token() {
         Some(text.windows(2).position(|v| v == b"2x").unwrap())
     );
 }
+/// A script's animations with their events, and its model tags.
+fn outline(s: &ModelScript) -> String {
+    let text = |v: &[u8]| String::from_utf8(v.to_vec()).unwrap();
+    let mut out = String::new();
+    for a in &s.animations {
+        out += &format!("{}[", text(&a.common.name));
+        for e in &a.events {
+            out += &match e {
+                Event::Tag(t) => format!("<tag {}>", t.frame),
+                Event::Other(OtherEvent {
+                    frame,
+                    kind: OtherKind::Instruction(name),
+                    data,
+                }) => format!("<{} {frame:?} {}>", text(name), text(data)),
+                _ => panic!("{e:?}"),
+            };
+        }
+        out += "]";
+    }
+    for t in &s.model_tags {
+        out += &text(&t.name);
+    }
+    out
+}
+#[test]
+fn unknown_source_events_keep_their_text_and_nothing_else() {
+    use Recovery::*;
+    // `$A` and `$B` stand for two animations.
+    for (body, expected, recoveries) in [
+        // Closed: whatever stands between the parentheses is data.
+        (
+            "$A{*e( 4 \"L H\" \"R\" ATTACH ) // note\n*f()*g(\"X )\" (2), 3 = a)*eventTag(9 \"N\")}$B",
+            "A[<*e Some(4) \"L H\" \"R\" ATTACH><*f None ><*g None \"X )\" (2), 3 = a><tag 9>]B[]",
+            &[][..],
+        ),
+        (
+            "$A{*e(1 a*b) *f(2 3 * 4)}$B",
+            "A[<*e Some(1) a*b><*f Some(2) 3 * 4>]B[]",
+            &[],
+        ),
+        ("$A{*e(1 {2})}$B", "A[<*e Some(1) {2}>]B[]", &[]),
+        ("$A{*e(1\n\"Y\"\n2)}$B", "A[<*e Some(1) \"Y\"\n2>]B[]", &[]),
+        ("$A{*e(1 {2 ani)}$B", "A[<*e Some(1) {2 ani>]B[]", &[]),
+        // Parentheses only separate words.
+        ("$A{*e 1 \"Y\"}$B", "A[<*e Some(1) \"Y\">]B[]", &[]),
+        (
+            "$A{*e // note\n(1 \"Y\")}$B",
+            "A[<*e Some(1) \"Y\">]B[]",
+            &[],
+        ),
+        (
+            "$A{*e(1 \"Y\") ATTACH}$B",
+            "A[<*e Some(1) \"Y\") ATTACH>]B[]",
+            &[],
+        ),
+        // Never closed: the next event, statement or the end of the block ends it.
+        (
+            "$A*e(1 \"Y\"\nmodelTag(\"T\" \"N\")\n$B)",
+            "A[<*e Some(1) \"Y\">]B[]T",
+            &[UnbracedEvents, UnclosedEvent],
+        ),
+        (
+            "$A{*e(1 \"Y\"\n\"Z\"\n*eventTag(9 \"N\")}$B",
+            "A[<*e Some(1) \"Y\"\n\"Z\"><tag 9>]B[]",
+            &[UnclosedEvent],
+        ),
+        (
+            "$A{*e(1 2*eventTag(9 \"N\")}$B",
+            "A[<*e Some(1) 2><tag 9>]B[]",
+            &[UnclosedEvent],
+        ),
+        (
+            "$A{*e(1 \"Y\" 2\n}$B",
+            "A[<*e Some(1) \"Y\" 2>]B[]",
+            &[UnclosedEvent],
+        ),
+        // Untidy text is recorded as in any other statement.
+        (
+            "$A{*e(1 \"Y)\n*eventTag(9 \"N\")}$B",
+            "A[<*e Some(1) \"Y><tag 9>]B[]",
+            &[MissingQuote, ClosingParenthesisInUnclosedString],
+        ),
+        (
+            "$A{*e(1 2 / note\n)}$B",
+            "A[<*e Some(1) 2>]B[]",
+            &[SingleSlashComment],
+        ),
+        (
+            "modelTag(\"T\" \"N\" \"M)\n$A$B",
+            "A[]B[]T",
+            &[MissingQuote, ClosingParenthesisInUnclosedString],
+        ),
+        // A word before an opening parenthesis is a statement, and an unknown one is an error.
+        ("$A*e(1)\nfuture(\"X\")", "Unsupported", &[]),
+    ] {
+        let ani = |name| format!("ani(\"{name}\" 1 \"\" 0 0 M \"A.ASC\" F 0 9)");
+        match source(&body.replace("$A", &ani("A")).replace("$B", &ani("B"))) {
+            Ok(s) => {
+                let found: Vec<_> = s.diagnostics.iter().map(|d| d.recovery).collect();
+                assert_eq!(outline(&s), expected, "{body}");
+                assert_eq!(found, recoveries, "{body}");
+            }
+            Err(e) => assert_eq!(format!("{:?}", e.kind), expected, "{body}: {e}"),
+        }
+    }
+}
+#[test]
+fn events_without_a_type_are_kept_beside_their_neighbours() {
+    let ani = "ani(\"A\" 1 \"\" 0 0 M \"A.ASC\" F 0 9)";
+    // A known event is still refused when its data is broken.
+    for event in ["*eventPFXStop(1 x)", "*eventTag(1, \"N\")"] {
+        let e = source(&format!("{ani}{{{event}}}")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::InvalidData);
+    }
+
+    // The chunk of a tag becomes one of an unknown kind; the group still counts it.
+    let mut chunks = parts(MSB);
+    let i = chunks.iter().position(|c| c.0 == 0xf5a3).unwrap();
+    chunks[i].0 = 0xf5a8;
+    let payload = chunks[i].2.clone();
+    let bytes: Vec<u8> = chunks.iter().flat_map(|(id, _, v)| chunk(*id, v)).collect();
+    let s = ModelScript::from_msb(&bytes, Limits::default()).unwrap();
+    let frame = i32::from_le_bytes(payload[..4].try_into().unwrap());
+    let kept = Event::Other(OtherEvent {
+        frame: Some(frame),
+        kind: OtherKind::Chunk(0xf5a8),
+        data: payload[4..].to_vec(),
+    });
+    assert!(s.animations.iter().any(|a| a.events.contains(&kept)));
+}
+#[test]
+fn unknown_data_is_limited_like_any_other_string() {
+    let limits = Limits {
+        string_bytes: 16,
+        ..Limits::default()
+    };
+    let animation = parts(MSB_MODEL_TAG_PADDING)[1].clone();
+    for size in [16, 17] {
+        let text = format!(
+            "Model(\"M\"){{aniEnum{{aniBlend(\"A\" \"B\"){{*eventFuture(1 {})}}}}}}",
+            "x".repeat(size)
+        );
+        let event = [&1i32.to_le_bytes()[..], &vec![0; size]].concat();
+        let end = chunk(0xffff, &[]);
+        let results = [
+            ModelScript::from_mds(text.as_bytes(), limits),
+            ModelScript::from_msb(
+                &[
+                    chunk(0xf520, &animation.2),
+                    chunk(0xf5a8, &event),
+                    end.clone(),
+                ]
+                .concat(),
+                limits,
+            ),
+            ModelScript::from_msb(&[chunk(0xf510, &vec![0; size]), end].concat(), limits),
+        ];
+        for result in results {
+            let kind = result.err().map(|e| e.kind);
+            assert_eq!(kind, (size > 16).then_some(ErrorKind::LimitExceeded));
+        }
+    }
+}
 #[test]
 fn compiled_group_counts_orphans_and_unknowns() {
     let bytes = edited(MSB, 0xf5a0, |v| v.copy_from_slice(&28u32.to_le_bytes()));
@@ -547,22 +717,27 @@ fn compiled_group_counts_orphans_and_unknowns() {
             .kind,
         ErrorKind::InvalidData
     );
-    let bytes = [chunk(0xf5a5, &[0; 8]), chunk(0xffff, &[])].concat();
-    assert_eq!(
-        ModelScript::from_msb(&bytes, Limits::default())
-            .unwrap_err()
-            .kind,
-        ErrorKind::InvalidData
-    );
-    for id in [0xf510, 0xf5a6, 0x4321] {
-        let bytes = [chunk(id, &[]), chunk(0xffff, &[])].concat();
+    for id in [0xf5a5, 0xf5a6] {
+        let bytes = [chunk(id, &[0; 8]), chunk(0xffff, &[])].concat();
         assert_eq!(
             ModelScript::from_msb(&bytes, Limits::default())
                 .unwrap_err()
                 .kind,
-            ErrorKind::Unsupported
+            ErrorKind::InvalidData
         );
     }
+    // An unknown chunk of a script is kept; an id outside their range is damage.
+    let with = |id| {
+        let bytes = [chunk(0xf200, &[]), chunk(id, b"\x19?"), chunk(0xf2ff, &[])];
+        ModelScript::from_msb(
+            &[bytes.concat(), chunk(0xffff, &[])].concat(),
+            Limits::default(),
+        )
+    };
+    let other = with(0xf510).unwrap().other_chunks;
+    assert_eq!((other.len(), other[0].id, other[0].offset), (1, 0xf510, 6));
+    assert_eq!(other[0].data, b"\x19?");
+    assert_eq!(with(0x4321).unwrap_err().kind, ErrorKind::Unsupported);
 }
 #[test]
 fn compiled_events_bind_last_animation_across_blends_and_combinations() {

@@ -278,8 +278,9 @@ pub struct OtherEvent {
     /// word of the chunk, or a whole number at the start of the text. None without one.
     pub frame: Option<i32>,
     pub kind: OtherKind,
-    /// What follows the frame: the rest of the chunk, or the text as written, without the
-    /// parentheses that enclose the whole event.
+    /// What follows the frame: the rest of the chunk, or the text as written. Parentheses
+    /// around the whole event are left out, `(1 "A" B)` gives `"A" B`; those that close
+    /// before its end are kept without the frame, `(1 "A") B` gives `("A") B`.
     pub data: Vec<u8>,
 }
 #[derive(Clone, PartialEq)]

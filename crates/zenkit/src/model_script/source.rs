@@ -492,12 +492,15 @@ impl<'a> Parser<'a, '_, '_> {
         };
         Ok(event)
     }
-    /// An event without a type of its own. It ends before the next entry of the script; its
-    /// text is kept as written, without the parentheses that enclose it.
+    /// An event without a type of its own. It ends before the next entry of the script and,
+    /// once its parentheses are closed, with its line.
     fn other_event(&mut self, kw: Token<'a>) -> Result<OtherEvent> {
         self.unknown_event = true;
         let (mut parentheses, mut braces) = (0usize, 0usize);
-        let mut enclosed = false;
+        // Inside the parentheses that open the event; past them, with text in them; and with
+        // text behind them too.
+        let (mut enclosed, mut passed, mut split) = (false, false, false);
+        let (mut closed, mut new_line) = (false, false);
         let mut frame = None;
         let mut text: Option<(usize, usize)> = None;
         let mut last = Kind::Word;
@@ -506,15 +509,22 @@ impl<'a> Parser<'a, '_, '_> {
             let t = self.peek()?;
             let start = t.offset - self.base;
             let inside = parentheses > 0;
+            new_line |= self.bytes[before..start]
+                .iter()
+                .any(|c| matches!(c, b'\r' | b'\n'));
             let glued =
                 start == before && matches!(last, Kind::Word | Kind::Number | Kind::Unknown);
             if match t.kind {
                 Kind::Eof => true,
                 Kind::Left => !inside,
                 Kind::Right => braces == 0,
-                Kind::Word => self.begins_entry(t, inside, glued),
-                _ => false,
+                Kind::Word => self.begins_entry(t, inside, glued, new_line),
+                Kind::Close => false,
+                Kind::Open | Kind::String | Kind::Number => new_line && closed && !inside,
+                Kind::Colon | Kind::Unknown => new_line && !inside,
             } {
+                // What follows is read again by the rules of known statements.
+                (self.look, self.pos) = (None, start);
                 break;
             }
             self.next()?;
@@ -532,13 +542,18 @@ impl<'a> Parser<'a, '_, '_> {
                 Kind::Close => {
                     parentheses -= 1;
                     if parentheses == 0 {
-                        braces = 0;
-                        keep = !std::mem::take(&mut enclosed);
+                        (braces, closed) = (0, true);
+                        if std::mem::take(&mut enclosed) {
+                            keep = false;
+                            passed = text.is_some();
+                        }
                     }
                 }
                 Kind::Number if frame.is_none() && text.is_none() => {
                     let next = self.bytes.get(self.pos);
-                    if next.is_none_or(|&c| space(c) || b"\"();/".contains(&c)) {
+                    if next.is_none_or(|&c| {
+                        space(c) || b"\"();/{}".contains(&c) || c == b'*' && !inside
+                    }) {
                         frame = parse_int(t.raw).ok();
                         keep = frame.is_none();
                     }
@@ -546,8 +561,10 @@ impl<'a> Parser<'a, '_, '_> {
                 _ => {}
             }
             if keep {
+                split |= passed;
                 text = Some((text.map_or(start, |(start, _)| start), self.pos));
             }
+            new_line &= t.kind == Kind::Close && !inside;
             last = t.kind;
         }
         self.unknown_event = false;
@@ -555,32 +572,34 @@ impl<'a> Parser<'a, '_, '_> {
             self.diagnostic(kw.offset, Recovery::UnclosedEvent)?;
         }
         let (start, end) = text.unwrap_or_default();
+        let opening: &[u8] = if split { b"(" } else { b"" };
+        let data = [opening, &self.bytes[start..end]].concat();
         Ok(OtherEvent {
             frame,
             kind: OtherKind::Instruction(self.b.copy(kw.raw, Some(kw.offset))?),
-            data: kept(&self.bytes[start..end], self.base + start, self.b)?,
+            data: kept(&data, self.base + start, self.b)?,
         })
     }
     /// Whether the word just read inside an unknown event begins the next entry instead:
-    /// `*name`, unless it goes on from a word or number (`a*b`) and names no `*event`; inside
-    /// parentheses a known statement with its first string, outside them any with its opening
-    /// parenthesis.
-    fn begins_entry(&self, t: Token<'a>, inside: bool, glued: bool) -> bool {
+    /// `*name`, but inside parentheses not one that goes on from a word or number (`a*b`) and
+    /// names no `*event`; a known statement or the first word of a line, inside parentheses
+    /// only with a string next; outside them any word with a parenthesis or string next.
+    fn begins_entry(&self, t: Token<'a>, inside: bool, glued: bool, new_line: bool) -> bool {
         if let [b'*', c, ..] = t.raw {
             let event = t.raw.get(..6);
-            return !c.is_ascii_digit()
-                && (!glued || event.is_some_and(|v| v.eq_ignore_ascii_case(b"*event")));
+            let named = event.is_some_and(|v| v.eq_ignore_ascii_case(b"*event"));
+            return !inside || named || !glued && !c.is_ascii_digit();
         }
-        let known = STATEMENTS.iter().any(|v| t.raw.eq_ignore_ascii_case(v));
+        let first = new_line || STATEMENTS.iter().any(|v| t.raw.eq_ignore_ascii_case(v));
         let mut comment = false;
         let next = self.bytes[self.pos..].iter().find(|&&c| {
             comment = c == b'/' || comment && !matches!(c, b'\r' | b'\n');
             !(comment || space(c) || inside && c == b'(')
         });
         if inside {
-            known && next == Some(&b'"')
+            first && next == Some(&b'"')
         } else {
-            known || next == Some(&b'(')
+            first || matches!(next, Some(b'(' | b'"'))
         }
     }
     fn enumeration(&mut self, s: &mut ModelScript) -> Result<()> {

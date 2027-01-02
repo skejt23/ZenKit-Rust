@@ -589,6 +589,7 @@ fn unknown_source_events_keep_their_text_and_nothing_else() {
         ("$A{*e(1\n\"Y\"\n2)}$B", "A[<*e Some(1) \"Y\"\n2>]B[]", &[]),
         ("$A{*e(1 {2 ani)}$B", "A[<*e Some(1) {2 ani>]B[]", &[]),
         // Parentheses only separate words.
+        ("$A{*e 1}$B", "A[<*e Some(1) >]B[]", &[]),
         ("$A{*e 1 \"Y\"}$B", "A[<*e Some(1) \"Y\">]B[]", &[]),
         (
             "$A{*e // note\n(1 \"Y\")}$B",
@@ -597,7 +598,7 @@ fn unknown_source_events_keep_their_text_and_nothing_else() {
         ),
         (
             "$A{*e(1 \"Y\") ATTACH}$B",
-            "A[<*e Some(1) \"Y\") ATTACH>]B[]",
+            "A[<*e Some(1) (\"Y\") ATTACH>]B[]",
             &[],
         ),
         // Never closed: the next event, statement or the end of the block ends it.
@@ -637,8 +638,25 @@ fn unknown_source_events_keep_their_text_and_nothing_else() {
             "A[]B[]T",
             &[MissingQuote, ClosingParenthesisInUnclosedString],
         ),
-        // A word before an opening parenthesis is a statement, and an unknown one is an error.
+        // Without its parentheses an event goes on over the line, as a known one does.
+        (
+            "$A{*e 1\n\"Y\"\n(2)\n)*f(3) 4)}$B",
+            "A[<*e Some(1) \"Y\"\n(2)><*f Some(3) 4>]B[]",
+            &[],
+        ),
+        (
+            "$A{*e(1)\n(*eventTag(9 \"N\"))}$B",
+            "A[<*e Some(1) ><tag 9>]B[]",
+            &[],
+        ),
+        // An unknown statement is an error after an event and never a part of it.
+        ("$A*e(1 \"Y\")\nfuture \"X\" \"Z\"", "Unsupported", &[]),
+        ("$A*e(1 \"Y\")\nfuture:25", "Unsupported", &[]),
+        ("$A{*e(1 \"Y\")\nfuture \"X\"}$B", "Unsupported", &[]),
+        ("$A*e 1 \"Y\"\nfuture \"X\"", "Unsupported", &[]),
+        ("$A*e(1 \"Y\") future \"X\"", "Unsupported", &[]),
         ("$A*e(1)\nfuture(\"X\")", "Unsupported", &[]),
+        ("$A*e(1 \"Y\"\nfuture(\"X\")\n)", "Unsupported", &[]),
     ] {
         let ani = |name| format!("ani(\"{name}\" 1 \"\" 0 0 M \"A.ASC\" F 0 9)");
         match source(&body.replace("$A", &ani("A")).replace("$B", &ani("B"))) {
